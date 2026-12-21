@@ -1,0 +1,6 @@
+# caches de téléchargement (régénérés par build.cmd) — sauf le relief, long à refaire
+data/cache/*
+!data/cache/elev.json
+data/*.map.json
+data/*.log
+*.zip

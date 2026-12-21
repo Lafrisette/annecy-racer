@@ -1,0 +1,1310 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Annecy Racer — vue libre</title>
+<style>
+  html,body{margin:0;height:100%;background:#1d2a33;overflow:hidden;font-family:ui-monospace,Menlo,Consolas,monospace;color:#f4ecd8;user-select:none;-webkit-user-select:none;touch-action:none}
+  #game{position:fixed;inset:0;width:100%;height:100%;image-rendering:pixelated;image-rendering:crisp-edges}
+  #labels{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+  .hud{position:fixed;pointer-events:none;text-shadow:0 1px 0 #000,1px 0 0 #000,-1px 0 0 #000,0 -1px 0 #000;font-size:13px;line-height:1.35}
+  #info{top:10px;left:12px}
+  #info b{color:#ffd36b;letter-spacing:1px}
+  #help{bottom:28px;left:12px;opacity:.92;max-width:430px}
+  #tp{top:10px;right:12px;text-align:right;pointer-events:auto}
+  #tp button{display:block;margin:0 0 3px auto;background:rgba(20,30,38,.72);color:#f4ecd8;border:1px solid rgba(255,211,107,.35);font:12px ui-monospace,Menlo,Consolas,monospace;padding:3px 7px;cursor:pointer}
+  #tp button:hover{background:rgba(60,80,90,.9)}
+  #attr{position:fixed;right:6px;bottom:4px;font-size:11px;opacity:.85;pointer-events:none;text-shadow:0 1px 0 #000}
+  #loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;background:#1d2a33;z-index:9;font-size:15px}
+  #loading .bar{width:260px;height:8px;background:#33444f;margin-top:12px}
+  #loading .bar i{display:block;height:100%;width:0;background:#ffd36b;transition:width .2s}
+  #speedo{right:16px;bottom:30px;text-align:right}
+  #speedo .v{font-size:38px;font-weight:bold;color:#ffd36b;line-height:1}
+  #speedo .u{font-size:12px;opacity:.85}
+  #speedo .bar{width:150px;height:7px;background:rgba(0,0,0,.5);border:1px solid rgba(255,211,107,.5);margin:6px 0 0 auto}
+  #speedo .bar i{display:block;height:100%;background:linear-gradient(90deg,#ff9a3c,#ffd36b)}
+  #road{top:10px;left:50%;transform:translateX(-50%);text-align:center;font-size:14px}
+  #touch{position:fixed;inset:0;pointer-events:none;display:none}
+  #touch.on{display:block}
+  #touch div{position:absolute;bottom:18px;width:64px;height:64px;border-radius:50%;background:rgba(20,30,38,.45);border:2px solid rgba(255,211,107,.45);pointer-events:auto;display:flex;align-items:center;justify-content:center;font-size:22px;color:#ffd36b}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<canvas id="labels"></canvas>
+<div id="info" class="hud"></div>
+<div id="help" class="hud"></div>
+<div id="tp" class="hud"></div>
+<div id="attr"></div>
+<div id="speedo" class="hud"><div class="v" id="spd">0</div><div class="u">km/h · <span id="surf"></span></div><div class="bar"><i id="boostbar"></i></div></div>
+<div id="road" class="hud"></div>
+<div id="touch"><div data-k="KeyA" style="left:16px">◀</div><div data-k="KeyD" style="left:92px">▶</div><div data-k="Space" style="right:168px;width:56px;height:56px;font-size:13px">FREIN<br>À MAIN</div><div data-k="KeyS" style="right:92px">▼</div><div data-k="KeyW" style="right:16px;bottom:90px">▲</div><div data-k="ShiftLeft" style="right:16px">⚡</div></div>
+<div id="loading"><div id="loadmsg">Chargement de la carte…</div><div class="bar"><i id="loadbar"></i></div></div>
+
+<!-- Données de carte injectées par tools/inject.js -->
+<script id="mapmeta" type="application/json">/*MAPMETA*/</script>
+<script id="mapblob" type="text/plain">/*MAPBLOB*/</script>
+
+<script>
+'use strict';
+/* =====================================================================
+ * 1. CONFIG
+ * ===================================================================== */
+const CFG = {
+  targetH: 270,            // hauteur interne du canvas (pixels "jeu")
+  tilt: 0.72,              // hauteur 1 m → 0,72 m vers le haut de l'écran (vue oblique)
+  chunkPx: 256,            // taille d'un bloc de sol pré-rendu
+  maxLevel: 6,             // LOD : niveau L → 2^(1-L) px/m
+  liveZoom: 0.9,           // au-dessus : arbres et bâtiments en volume
+  chunkBudgetMs: 9,        // temps max de génération de blocs par image
+  cacheMax: 260,           // blocs gardés en mémoire
+  sun: [-0.62, -0.62, 0.48],   // lumière venant du nord-ouest
+  reliefBoost: 1.35,
+  zoomMin: 0.03, zoomMax: 4,
+};
+
+/* =====================================================================
+ * 2. OUTILS — hash, bruit, couleurs
+ * ===================================================================== */
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+function hash2(x, y) {
+  let h = (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function hex(c) { const n = parseInt(c.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; }
+const rgb = (r, g, b, a = 1) => `rgba(${r | 0},${g | 0},${b | 0},${a})`;
+function shadeHex(c, f) { const [r, g, b] = hex(c); return rgb(clamp(r * f, 0, 255), clamp(g * f, 0, 255), clamp(b * f, 0, 255)); }
+// bruit de valeur périodique (pour textures qui se répètent sans couture)
+function vnoise(x, y, per, seed) {
+  const xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi;
+  const g = (i, j) => hash2(((i % per) + per) % per + seed * 131, ((j % per) + per) % per + seed * 71);
+  const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+  return lerp(lerp(g(xi, yi), g(xi + 1, yi), sx), lerp(g(xi, yi + 1), g(xi + 1, yi + 1), sx), sy);
+}
+function mkCanvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+
+/* =====================================================================
+ * 3. STOCKAGE (localStorage protégé)
+ * ===================================================================== */
+const Store = {
+  get(k, d) { try { const v = localStorage.getItem('annecyRacer.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('annecyRacer.' + k, JSON.stringify(v)); } catch (e) { /* stockage indisponible */ } },
+};
+
+/* =====================================================================
+ * 4. DÉCODAGE DE LA CARTE (base64 → gzip → binaire varint)
+ * ===================================================================== */
+class Reader {
+  constructor(u8) { this.b = u8; this.p = 0; }
+  u8() { return this.b[this.p++]; }
+  uv() { let v = 0, m = 1, c; do { c = this.b[this.p++]; v += (c & 127) * m; m *= 128; } while (c & 128); return v; }
+  sv() { const v = this.uv(); return v % 2 ? -(v + 1) / 2 : v / 2; }
+  pts() {
+    const n = this.uv(), a = new Float32Array(n * 2); let x = 0, y = 0;
+    for (let i = 0; i < n; i++) { x += this.sv(); y += this.sv(); a[2 * i] = x / 2; a[2 * i + 1] = y / 2; }
+    return a;
+  }
+}
+function bboxOf(arrs) {
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  for (const a of arrs) for (let i = 0; i < a.length; i += 2) { const x = a[i], y = a[i + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  return [x0, y0, x1, y1];
+}
+async function decodeMap(progress) {
+  const meta = JSON.parse(document.getElementById('mapmeta').textContent);
+  const b64 = document.getElementById('mapblob').textContent.trim();
+  progress(0.1, 'Décompression…');
+  const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  const ds = new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'));
+  const raw = new Uint8Array(await new Response(ds).arrayBuffer());
+  progress(0.35, 'Lecture du relief…');
+  const r = new Reader(raw), M = { meta };
+  // relief
+  const gw = r.uv(), gh = r.uv(), cell = r.uv(), hm = new Float32Array(gw * gh);
+  for (let j = 0; j < gh; j++) { let v = 0; for (let i = 0; i < gw; i++) { v += r.sv(); hm[j * gw + i] = v / 2; } }
+  M.elev = { gw, gh, cell, h: hm };
+  progress(0.5, 'Sol, forêts, lac…');
+  M.land = []; for (let n = r.uv(), i = 0; i < n; i++) { const cls = r.u8(), rings = []; for (let k = r.uv(); k--;) rings.push(r.pts()); M.land.push({ cls, rings, bb: bboxOf([rings[0]]), seed: hash2(i, 7) }); }
+  M.ww = []; for (let n = r.uv(), i = 0; i < n; i++) { const w = r.u8() / 4, pts = r.pts(); M.ww.push({ w, pts, bb: bboxOf([pts]) }); }
+  progress(0.65, 'Routes…');
+  M.roads = []; for (let n = r.uv(), i = 0; i < n; i++) {
+    const rt = r.u8(), flags = r.u8(), ll = r.u8(), name = r.uv(), maxspeed = r.u8(), width = r.u8() / 8, pts = r.pts();
+    M.roads.push({ rt, flags, lanes: ll & 15, layer: (ll >> 4) - 3, name, maxspeed, width, pts, bb: bboxOf([pts]) });
+  }
+  progress(0.8, 'Bâtiments…');
+  M.blds = []; for (let n = r.uv(), i = 0; i < n; i++) {
+    const k = r.u8(), h = r.u8() / 4, pts = r.pts(), bb = bboxOf([pts]);
+    M.blds.push({ kind: k & 127, flat: k >> 7, h, pts, bb, seed: hash2(i, 13) });
+  }
+  return M;
+}
+
+/* =====================================================================
+ * 5. MONDE — relief, index spatial, raster d'occupation du sol
+ * ===================================================================== */
+const World = {
+  M: null, W: 0, H: 0, IC: 256,   // taille de cellule d'index (m)
+  init(M) {
+    this.M = M; this.W = M.meta.width; this.H = M.meta.height;
+    this.LAND = Object.fromEntries(M.meta.land.map((n, i) => [n, i]));
+    this.RT = Object.fromEntries(M.meta.roads.map((n, i) => [n, i]));
+    this.gx = Math.ceil(this.W / this.IC) + 1; this.gy = Math.ceil(this.H / this.IC) + 1;
+    this.idx = {};
+    for (const k of ['land', 'ww', 'roads', 'blds']) this.idx[k] = this.buildIndex(M[k]);
+    this.stamp = new Uint32Array(Math.max(M.land.length, M.ww.length, M.roads.length, M.blds.length) + 1); this.stampN = 1;
+    this.prepShade();
+  },
+  buildIndex(list) {
+    const g = Array.from({ length: this.gx * this.gy }, () => []);
+    list.forEach((f, id) => {
+      const [x0, y0, x1, y1] = f.bb;
+      const i0 = clamp(Math.floor(x0 / this.IC), 0, this.gx - 1), i1 = clamp(Math.floor(x1 / this.IC), 0, this.gx - 1);
+      const j0 = clamp(Math.floor(y0 / this.IC), 0, this.gy - 1), j1 = clamp(Math.floor(y1 / this.IC), 0, this.gy - 1);
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) g[j * this.gx + i].push(id);
+    });
+    return g;
+  },
+  // identifiants (triés = ordre de dessin) des objets touchant un rectangle
+  query(kind, x0, y0, x1, y1) {
+    const g = this.idx[kind], out = [], st = this.stamp, s = ++this.stampN;
+    const i0 = clamp(Math.floor(x0 / this.IC), 0, this.gx - 1), i1 = clamp(Math.floor(x1 / this.IC), 0, this.gx - 1);
+    const j0 = clamp(Math.floor(y0 / this.IC), 0, this.gy - 1), j1 = clamp(Math.floor(y1 / this.IC), 0, this.gy - 1);
+    const L = this.M[kind];
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) for (const id of g[j * this.gx + i]) {
+      if (st[id] === s) continue; st[id] = s;
+      const b = L[id].bb; if (b[2] < x0 || b[0] > x1 || b[3] < y0 || b[1] > y1) continue;
+      out.push(id);
+    }
+    return out.sort((a, b) => a - b);
+  },
+  // altitude bilinéaire (m)
+  alt(x, y) {
+    const E = this.M.elev, fx = clamp(x / E.cell, 0, E.gw - 1.001), fy = clamp(y / E.cell, 0, E.gh - 1.001);
+    const i = fx | 0, j = fy | 0, ax = fx - i, ay = fy - j, k = j * E.gw + i, h = E.h;
+    return (h[k] * (1 - ax) + h[k + 1] * ax) * (1 - ay) + (h[k + E.gw] * (1 - ax) + h[k + E.gw + 1] * ax) * ay;
+  },
+  // ombrage et pente précalculés à chaque nœud de la grille
+  prepShade() {
+    const E = this.M.elev, { gw, gh, cell, h } = E;
+    const sh = new Float32Array(gw * gh), sl = new Float32Array(gw * gh);
+    const [lx, ly, lz] = CFG.sun, ln = Math.hypot(lx, ly, lz), flat = lz / ln, B = CFG.reliefBoost;
+    for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
+      const k = j * gw + i;
+      const dx = (h[j * gw + Math.min(i + 1, gw - 1)] - h[j * gw + Math.max(i - 1, 0)]) / (2 * cell) * B;
+      const dy = (h[Math.min(j + 1, gh - 1) * gw + i] - h[Math.max(j - 1, 0) * gw + i]) / (2 * cell) * B;
+      const nl = Math.hypot(dx, dy, 1);
+      sh[k] = ((-dx * lx - dy * ly + lz) / nl / ln) / flat;
+      sl[k] = Math.acos(1 / Math.hypot(dx / B, dy / B, 1));
+    }
+    E.shade = sh; E.slope = sl;
+  },
+
+  /* Raster d'occupation du sol (2 m/px, tuiles de 1024 m) — sert à placer
+   * les arbres : classe de sol, 250 = route, 251 = bâtiment. */
+  LT: 1024, LR: 2, ltCache: new Map(),
+  landTile(tx, ty) {
+    const key = tx + ',' + ty; let t = this.ltCache.get(key);
+    if (t) return t;
+    const n = this.LT / this.LR, c = mkCanvas(n, n), g = c.getContext('2d');
+    const x0 = tx * this.LT, y0 = ty * this.LT;
+    g.fillStyle = 'rgb(0,0,0)'; g.fillRect(0, 0, n, n);
+    g.setTransform(1 / this.LR, 0, 0, 1 / this.LR, -x0 / this.LR, -y0 / this.LR);
+    for (const id of this.query('land', x0, y0, x0 + this.LT, y0 + this.LT)) {
+      const f = this.M.land[id]; g.fillStyle = `rgb(${f.cls},0,0)`; g.beginPath(); for (const r of f.rings) tracePath(g, r, true); g.fill('evenodd');
+    }
+    g.strokeStyle = 'rgb(17,0,0)'; g.lineCap = 'round';
+    for (const id of this.query('ww', x0, y0, x0 + this.LT, y0 + this.LT)) { const f = this.M.ww[id]; g.lineWidth = f.w; g.beginPath(); tracePath(g, f.pts, false); g.stroke(); }
+    for (const id of this.query('roads', x0, y0, x0 + this.LT, y0 + this.LT)) {
+      const f = this.M.roads[id]; if (f.flags & 4 || f.rt === this.RT.rail) continue;
+      const st = ROAD_STYLE[f.rt], fill = f.flags & 32 ? 'pave' : (f.flags & 8 || st.fill === 'dirt') ? 'dirt' : st.fill === 'pave' ? 'pave' : 'asph';
+      g.strokeStyle = fill === 'dirt' ? 'rgb(252,0,0)' : fill === 'pave' ? 'rgb(253,0,0)' : 'rgb(250,0,0)';
+      g.lineWidth = (f.width > 0 ? clamp(f.width + 1, st.w * 0.6, st.w * 1.6) : st.w) + 1.2; g.beginPath(); tracePath(g, f.pts, false); g.stroke();
+    }
+    g.fillStyle = 'rgb(251,0,0)';
+    for (const id of this.query('blds', x0, y0, x0 + this.LT, y0 + this.LT)) { const f = this.M.blds[id]; g.beginPath(); tracePath(g, f.pts, true); g.fill(); }
+    const d = g.getImageData(0, 0, n, n).data; t = new Uint8Array(n * n);
+    for (let i = 0; i < t.length; i++) t[i] = d[i * 4];
+    this.ltCache.set(key, t);
+    if (this.ltCache.size > 48) this.ltCache.delete(this.ltCache.keys().next().value);
+    return t;
+  },
+  landAt(x, y) {
+    if (x < 0 || y < 0 || x >= this.W || y >= this.H) return 17;
+    const tx = Math.floor(x / this.LT), ty = Math.floor(y / this.LT), t = this.landTile(tx, ty), n = this.LT / this.LR;
+    return t[(((y - ty * this.LT) / this.LR) | 0) * n + (((x - tx * this.LT) / this.LR) | 0)];
+  },
+};
+function tracePath(g, a, closed) {
+  g.moveTo(a[0], a[1]);
+  for (let i = 2; i < a.length; i += 2) g.lineTo(a[i], a[i + 1]);
+  if (closed) g.closePath();
+}
+
+/* =====================================================================
+ * 6. PALETTE & TEXTURES — l'identité visuelle de la carte
+ * ===================================================================== */
+// couleur de base par classe de sol (ordre = meta.land)
+const LAND_COLORS = {
+  meadow: '#829f55', farm: '#b9bf68', urban: '#b9b394', industrial: '#aba397', park: '#79ad4e', scrub: '#7c9a4c',
+  grass: '#93bd5c', orchard: '#97b957', wetland: '#6f9a6c', forest_broad: '#3f7034', forest_needle: '#2b5432',
+  forest_mixed: '#36633a', rock: '#a29d93', scree: '#b9b2a4', beach: '#e2d2a0', pitch: '#76a34e', parking: '#8c8a86',
+  water: '#2f7491', pier: '#8a6b48',
+};
+const FARM_TINTS = ['#c9bd6a', '#a9c160', '#b59a6c', '#c2cc78', '#d2b65e'];
+// routes : largeur (m), revêtement, marquage
+const ROAD_STYLE = [
+  /* motorway */     { w: 20, fill: 'asph', mark: 'motor', min: 0 },
+  /* trunk */        { w: 13, fill: 'asph', mark: 'edge', min: 0 },
+  /* primary */      { w: 9.5, fill: 'asph', mark: 'edge', min: 0 },
+  /* secondary */    { w: 8, fill: 'asph', mark: 'center', min: 0 },
+  /* tertiary */     { w: 7, fill: 'asph', mark: 'center', min: 0.03 },
+  /* unclassified */ { w: 5.5, fill: 'asph', mark: null, min: 0.12 },
+  /* residential */  { w: 6, fill: 'asph', mark: null, min: 0.12 },
+  /* service */      { w: 3.6, fill: 'asph', mark: null, min: 0.4 },
+  /* living */       { w: 5, fill: 'pave', mark: null, min: 0.2 },
+  /* pedestrian */   { w: 5, fill: 'pave', mark: null, min: 0.2 },
+  /* track */        { w: 3, fill: 'dirt', mark: null, min: 0.25 },
+  /* path */         { w: 1.4, fill: 'dirt', mark: null, min: 0.5 },
+  /* cycleway */     { w: 2.2, fill: 'cycle', mark: null, min: 0.5 },
+  /* rail */         { w: 3.2, fill: 'rail', mark: null, min: 0.06 },
+];
+const Tex = {};
+function makeTexture(size, fn) {
+  const c = mkCanvas(size, size), g = c.getContext('2d'), im = g.createImageData(size, size), d = im.data;
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) { const [r, gg, b] = fn(x, y), i = (y * size + x) * 4; d[i] = r; d[i + 1] = gg; d[i + 2] = b; d[i + 3] = 255; }
+  g.putImageData(im, 0, 0); return c;
+}
+function texVariant(base, amp, scale, seed, size = 64, extra) {
+  const [r, g, b] = hex(base);
+  return makeTexture(size, (x, y) => {
+    // périodes entières → la texture boucle sans couture
+    const per = Math.max(1, Math.round(size / scale)), sc = size / per;
+    let n = vnoise(x / sc, y / sc, per, seed) * 0.65 + vnoise(x / sc * 2, y / sc * 2, per * 2, seed + 3) * 0.35;
+    n = (n - 0.5) * amp + (hash2(x + seed * 999, y) - 0.5) * amp * 0.35;
+    let f = 1 + n; if (extra) f *= extra(x, y);
+    return [clamp(r * f, 0, 255), clamp(g * f, 0, 255), clamp(b * f, 0, 255)];
+  });
+}
+function buildTextures(ctx) {
+  const pat = c => ctx.createPattern(c, 'repeat');
+  const T = Tex.land = {};
+  for (const [k, col] of Object.entries(LAND_COLORS)) {
+    let c;
+    if (k.startsWith('forest')) c = texVariant(col, 0.55, 3.2, k.length, 64, (x, y) => { const v = vnoise(x / 4, y / 4, 16, 9); return v > 0.62 ? 1.22 : v < 0.3 ? 0.78 : 1; });
+    else if (k === 'urban') c = makeTexture(64, (x, y) => {           // quartiers : jardins et graviers mêlés
+      const n = vnoise(x / 16, y / 16, 4, 41) * 0.6 + vnoise(x / 8, y / 8, 8, 42) * 0.4, t = smooth(0.3, 0.7, n) * 0.75 + 0.1, j = (hash2(x, y + 900) - 0.5) * 8;
+      return [lerp(190, 152, t) + j, lerp(182, 164, t) + j, lerp(158, 110, t) + j];
+    });
+    else if (k === 'industrial' || k === 'parking') c = texVariant(col, 0.12, 8, 4);
+    else if (k === 'rock' || k === 'scree') c = texVariant(col, 0.32, 2, 7);
+    else if (k === 'orchard') c = texVariant(col, 0.15, 8, 5, 64, (x, y) => ((x % 8 < 3) && (y % 8 < 3)) ? 0.72 : 1);
+    else if (k === 'pier') c = texVariant(col, 0.15, 10, 8, 64, (x, y) => y % 4 === 0 ? 0.7 : 1);
+    else if (k === 'pitch') c = texVariant(col, 0.08, 16, 2, 64, (x, y) => (x % 16 < 8) ? 1.03 : 0.97);
+    else c = texVariant(col, 0.22, 7, k.charCodeAt(0));
+    T[k] = pat(c);
+  }
+  Tex.farm = FARM_TINTS.map((col, i) => pat(texVariant(col, 0.12, 6, 20 + i, 64, (x, y) => (y % 6 < 2 ? 0.86 : 1))));
+  Tex.asph = pat(texVariant('#5e6064', 0.14, 2, 31));
+  Tex.pave = pat(texVariant('#b6a990', 0.08, 10, 32, 64, (x, y) => ((x + (y >> 2 & 1) * 2) % 4 === 0 || y % 4 === 0) ? 0.86 : 1));
+  Tex.dirt = pat(texVariant('#b39a72', 0.25, 2, 33));
+  Tex.cycle = pat(texVariant('#8a5a50', 0.12, 3, 34));
+  // eau : vaguelettes répétables
+  const wv = mkCanvas(64, 64), wg = wv.getContext('2d');
+  wg.strokeStyle = 'rgba(190,235,240,0.35)'; wg.lineWidth = 1;
+  for (let i = 0; i < 26; i++) {
+    const x = hash2(i, 1) * 64, y = hash2(i, 2) * 64, l = 3 + hash2(i, 3) * 7;
+    for (const ox of [-64, 0, 64]) for (const oy of [-64, 0, 64]) { wg.beginPath(); wg.moveTo(x + ox, y + oy); wg.quadraticCurveTo(x + ox + l / 2, y + oy - 1.3, x + ox + l, y + oy); wg.stroke(); }
+  }
+  Tex.wave = pat(wv);
+}
+function setPat(p, k, angle = 0) { const m = new DOMMatrix(); if (angle) m.rotateSelf(angle); m.scaleSelf(k, k); p.setTransform(m); return p; }
+
+/* =====================================================================
+ * 7. RENDU DU SOL PAR BLOCS (cache LOD)
+ *    niveau L : 2^(1-L) px/m, bloc de 256 px → 128 m … 8 km
+ * ===================================================================== */
+const Ground = {
+  cache: new Map(), queue: [],
+  pxPerM: L => 2 ** (1 - L),
+  key: (L, i, j) => L + ':' + i + ':' + j,
+  get(L, i, j) { const k = this.key(L, i, j), c = this.cache.get(k); if (c) { this.cache.delete(k); this.cache.set(k, c); } return c; },
+  build(L, i, j) {
+    const S = this.pxPerM(L), N = CFG.chunkPx, size = N / S, x0 = i * size, y0 = j * size, x1 = x0 + size, y1 = y0 + size;
+    const c = mkCanvas(N, N), g = c.getContext('2d');
+    const M = World.M, LN = M.meta.land, k = 1 / S;
+    g.setTransform(S, 0, 0, S, -x0 * S, -y0 * S);
+    // a) prairie de fond + polygones de sol
+    g.fillStyle = setPat(Tex.land.meadow, k); g.fillRect(x0, y0, size, size);
+    const landIds = World.query('land', x0, y0, x1, y1), waterIds = [];
+    for (const id of landIds) {
+      const f = M.land[id], name = LN[f.cls];
+      if (name === 'water') { waterIds.push(id); continue; }
+      if (name === 'pier') continue;
+      if (S < 0.02 && (f.bb[2] - f.bb[0]) * S < 0.6 && (f.bb[3] - f.bb[1]) * S < 0.6) continue;
+      g.fillStyle = name === 'farm' ? setPat(Tex.farm[(f.seed * 5) | 0], k, f.seed * 180) : setPat(Tex.land[name], k);
+      g.beginPath(); for (const r of f.rings) tracePath(g, r, true); g.fill('evenodd');
+    }
+    // b) trous pour l'eau (lac, rivières) : la couche d'eau animée passe dessous
+    g.globalCompositeOperation = 'destination-out';
+    g.beginPath(); for (const id of waterIds) for (const r of M.land[id].rings) tracePath(g, r, true); g.fill('evenodd');
+    g.lineCap = g.lineJoin = 'round';
+    const wwIds = World.query('ww', x0, y0, x1, y1);
+    for (const id of wwIds) { const f = M.ww[id]; if (f.w < 6 && S < 0.1) continue; g.lineWidth = Math.max(f.w, (f.w >= 6 ? 1.2 : 0.7) / S); g.beginPath(); tracePath(g, f.pts, false); g.stroke(); }
+    g.globalCompositeOperation = 'source-over';
+    // c) passe pixel : ombrage du relief + teintes d'altitude/pente
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    const im = g.getImageData(0, 0, N, N), d = im.data;
+    const ov = g.createImageData(N, N), od = ov.data;
+    const E = M.elev, ec = E.cell, gw = E.gw, gh = E.gh;
+    for (let py = 0; py < N; py++) {
+      const wy = y0 + (py + 0.5) / S, fy = clamp(wy / ec, 0, gh - 1.001), jj = fy | 0, ay = fy - jj;
+      for (let px = 0; px < N; px++) {
+        const o = (py * N + px) * 4; if (d[o + 3] === 0) continue;
+        const wx = x0 + (px + 0.5) / S, fx = clamp(wx / ec, 0, gw - 1.001), ii = fx | 0, ax = fx - ii, kk = jj * gw + ii;
+        const w00 = (1 - ax) * (1 - ay), w10 = ax * (1 - ay), w01 = (1 - ax) * ay, w11 = ax * ay;
+        const sh = E.shade[kk] * w00 + E.shade[kk + 1] * w10 + E.shade[kk + gw] * w01 + E.shade[kk + gw + 1] * w11;
+        const al = E.h[kk] * w00 + E.h[kk + 1] * w10 + E.h[kk + gw] * w01 + E.h[kk + gw + 1] * w11;
+        const sl = E.slope[kk] * w00 + E.slope[kk + 1] * w10 + E.slope[kk + gw] * w01 + E.slope[kk + gw + 1] * w11;
+        let r = d[o], gg = d[o + 1], b = d[o + 2];
+        const ta = smooth(1300, 1900, al) * 0.3, tb = smooth(1800, 2250, al) * 0.45, tr = smooth(0.7, 1.0, sl) * 0.6;
+        if (ta > 0) { r = lerp(r, 178, ta); gg = lerp(gg, 176, ta); b = lerp(b, 108, ta); }
+        if (tb > 0) { r = lerp(r, 152, tb); gg = lerp(gg, 150, tb); b = lerp(b, 138, tb); }
+        if (tr > 0) { r = lerp(r, 146, tr); gg = lerp(gg, 139, tr); b = lerp(b, 126, tr); }
+        // lumière chaude, ombres bleutées
+        const f = clamp(0.64 + 0.38 * sh, 0.42, 1.2);
+        const dn = (hash2(wx * S | 0, wy * S | 0) - 0.5) * 6;
+        const wc = clamp(f - 1, -0.6, 0.4);              // >0 versant au soleil, <0 à l'ombre (continu)
+        d[o] = clamp(r * f * (1 + 0.12 * wc) + dn, 0, 255);
+        d[o + 1] = clamp(gg * f + dn, 0, 255);
+        d[o + 2] = clamp(b * f * (1 - 0.16 * wc) + dn, 0, 255);
+        // calque d'ombrage pour ce qui est dessiné ensuite (routes)
+        if (f < 1) { od[o + 3] = (1 - f) * 150; } else { od[o] = od[o + 1] = 255; od[o + 2] = 230; od[o + 3] = (f - 1) * 90; }
+      }
+    }
+    g.putImageData(im, 0, 0);
+    g.setTransform(S, 0, 0, S, -x0 * S, -y0 * S);
+    // d) hauts-fonds turquoise + écume le long des rives
+    if (waterIds.length) {
+      g.save(); g.beginPath(); for (const id of waterIds) for (const r of M.land[id].rings) tracePath(g, r, true); g.clip('evenodd');
+      g.lineJoin = 'round';
+      const shore = (w, col) => { g.lineWidth = Math.max(w, 1 / S); g.strokeStyle = col; g.beginPath(); for (const id of waterIds) for (const r of M.land[id].rings) tracePath(g, r, true); g.stroke(); };
+      shore(60, 'rgba(70,150,165,0.35)'); shore(26, 'rgba(95,185,180,0.45)'); shore(9, 'rgba(140,215,200,0.55)');
+      if (S >= 0.5) shore(1.6, 'rgba(240,250,245,0.75)');
+      g.restore();
+    }
+    // e) pontons
+    for (const id of landIds) { const f = M.land[id]; if (LN[f.cls] !== 'pier') continue; g.fillStyle = setPat(Tex.land.pier, k); g.beginPath(); for (const r of f.rings) tracePath(g, r, true); g.fill('evenodd'); }
+    // f) routes
+    drawRoads(g, S, x0, y0, x1, y1);
+    // g) calque d'ombrage par-dessus les routes
+    const oc = mkCanvas(N, N); oc.getContext('2d').putImageData(ov, 0, 0);
+    g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 0.55; g.drawImage(oc, 0, 0); g.globalAlpha = 1;
+    g.setTransform(S, 0, 0, S, -x0 * S, -y0 * S);
+    // h) vues lointaines : arbres et toits aplatis cuits dans le bloc
+    if (L >= 1 && L <= 3) bakeTrees(g, S, x0, y0, x1, y1);
+    if (L >= 1 && L <= 3) bakeBuildings(g, S, x0, y0, x1, y1);
+    return c;
+  },
+  ensure(L, i, j) {
+    const k = this.key(L, i, j);
+    if (this.cache.has(k)) return;
+    this.cache.set(k, this.build(L, i, j));
+    while (this.cache.size > CFG.cacheMax) this.cache.delete(this.cache.keys().next().value);
+  },
+};
+
+function drawRoads(g, S, x0, y0, x1, y1) {
+  const M = World.M, ids = World.query('roads', x0 - 30, y0 - 30, x1 + 30, y1 + 30), k = 1 / S, z = S;
+  const list = ids.map(id => M.roads[id]).filter(r => !(r.flags & 4) && z >= ROAD_STYLE[r.rt].min);
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  const wOf = r => { const st = ROAD_STYLE[r.rt]; let w = r.width > 0 ? clamp(r.width + 1, st.w * 0.6, st.w * 1.6) : st.w; /* largeur réelle (IGN) si connue */ if (r.lanes >= 3 && r.rt <= 3) w = Math.max(w, r.lanes * 3.3); return Math.max(w, (r.rt <= 4 ? 1.6 : 1) / S); };
+  const layers = [...new Set(list.map(r => r.layer))].sort((a, b) => a - b);
+  for (const ly of layers) {
+    const L = list.filter(r => r.layer === ly);
+    // ombres portées des ponts
+    for (const r of L) if (r.flags & 2) { g.strokeStyle = 'rgba(0,20,30,0.35)'; g.lineWidth = wOf(r) + 2; g.save(); g.translate(3, 4); g.beginPath(); tracePath(g, r.pts, false); g.stroke(); g.restore(); }
+    // bas-côtés / bordures
+    for (const r of L) {
+      if (r.rt === World.RT.path) continue;
+      g.strokeStyle = r.flags & 2 ? '#6c6a66' : r.rt === World.RT.rail ? 'rgba(90,80,70,0.55)' : (r.flags & 8 ? 'rgba(90,70,40,0.35)' : 'rgba(55,45,35,0.42)');
+      g.lineWidth = wOf(r) + (r.flags & 2 ? 1.6 : 1.8); g.beginPath(); tracePath(g, r.pts, false); g.stroke();
+    }
+    // revêtements
+    for (const r of L) {
+      const st = ROAD_STYLE[r.rt]; let fill = st.fill;
+      if (r.flags & 8 && fill === 'asph') fill = 'dirt';
+      if (r.flags & 32) fill = 'pave';
+      const w = wOf(r);
+      if (fill === 'rail') {
+        g.strokeStyle = '#8e8476'; g.lineWidth = w; g.beginPath(); tracePath(g, r.pts, false); g.stroke();
+        if (S >= 0.5) { g.strokeStyle = '#5b4a3a'; g.lineWidth = 2.4; g.setLineDash([0.35, 0.65]); g.lineCap = 'butt'; g.beginPath(); tracePath(g, r.pts, false); g.stroke(); g.setLineDash([]); g.lineCap = 'round';
+          g.strokeStyle = '#3d3d40'; g.lineWidth = 1.7; g.beginPath(); tracePath(g, r.pts, false); g.stroke();
+          g.strokeStyle = '#8e8476'; g.lineWidth = 1.1; g.beginPath(); tracePath(g, r.pts, false); g.stroke(); }
+        continue;
+      }
+      g.strokeStyle = setPat(Tex[fill], k); g.lineWidth = w; g.beginPath(); tracePath(g, r.pts, false); g.stroke();
+    }
+    // marquages au sol (vue proche seulement)
+    if (S >= 0.9) for (const r of L) {
+      const st = ROAD_STYLE[r.rt]; if (!st.mark || r.flags & 8) continue;
+      const w = wOf(r), lw = Math.max(0.16, 0.7 / S);
+      if (st.mark === 'edge' || st.mark === 'motor') {
+        g.strokeStyle = 'rgba(240,238,225,0.85)'; g.lineWidth = w - 0.8; g.beginPath(); tracePath(g, r.pts, false); g.stroke();
+        g.strokeStyle = setPat(Tex.asph, k); g.lineWidth = w - 0.8 - lw * 2; g.beginPath(); tracePath(g, r.pts, false); g.stroke();
+      }
+      if (!(r.flags & 1) && r.lanes !== 1) {
+        g.strokeStyle = 'rgba(245,242,228,0.85)'; g.lineWidth = lw; g.setLineDash(st.mark === 'center' ? [3, 7] : [3, 10]); g.lineCap = 'butt';
+        g.beginPath(); tracePath(g, r.pts, false); g.stroke(); g.setLineDash([]); g.lineCap = 'round';
+      }
+    }
+  }
+}
+
+/* =====================================================================
+ * 8. VÉGÉTATION — placement déterministe à partir du raster de sol
+ * ===================================================================== */
+const TREE_CELL = 5.5;
+const TREE_RULES = {   // classe → [probabilité, type (0 sapin, 1 feuillu, 2 mixte, 3 buisson, 4 verger)]
+  forest_needle: [0.9, 0], forest_broad: [0.9, 1], forest_mixed: [0.9, 2], park: [0.16, 1], urban: [0.045, 1],
+  meadow: [0.012, 2], grass: [0.03, 1], farm: [0.004, 1], scrub: [0.35, 3], wetland: [0.08, 1], orchard: [0.45, 4],
+  industrial: [0.01, 1], scree: [0.02, 0], rock: [0.01, 0], pitch: [0.003, 1],
+};
+let TREE_BY_CLASS = [];
+function initTrees() { TREE_BY_CLASS = World.M.meta.land.map(n => TREE_RULES[n] || null); }
+// arbre de la cellule (ci, cj), ou null
+function treeAt(ci, cj) {
+  const hx = hash2(ci, cj), hy = hash2(cj + 5113, ci), hp = hash2(ci * 3 + 1, cj * 7 + 2);
+  const x = (ci + 0.15 + hx * 0.7) * TREE_CELL, y = (cj + 0.15 + hy * 0.7) * TREE_CELL;
+  const cls = World.landAt(x, y), rule = TREE_BY_CLASS[cls];
+  if (!rule) return null;
+  // dégagement autour des routes et des bâtiments : la couronne ne doit pas couvrir la chaussée
+  for (const [ox, oy] of [[2.6, 0], [-2.6, 0], [0, 2.6], [0, -2.6]]) if (World.landAt(x + ox, y + oy) >= 250) return null;
+  const alt = World.alt(x, y);
+  let p = rule[0] * (1 - smooth(1650, 1950, alt));
+  if (hp > p) return null;
+  let type = rule[1], hv = hash2(ci + 77, cj + 91);
+  if (type === 2) type = (hv < 0.55 || alt > 1100) ? 0 : 1;
+  if (type === 1 && alt > 1250 && hv < 0.7) type = 0;
+  const size = type === 3 ? 1.6 + hv * 1.4 : type === 4 ? 3.5 + hv * 1.5 : type === 0 ? 10 + hv * 14 : 8 + hv * 10;
+  return { x, y, type, h: size, v: (hv * 4) | 0 };
+}
+const TREE_COLORS = [
+  ['#1f4229', '#2e5a34', '#4b7a43'],   // sapin
+  ['#355f27', '#4d7f34', '#78a647'],   // feuillu
+  null,
+  ['#4f6e32', '#6b8a3d', '#8daa52'],   // buisson
+  ['#4c7a30', '#669a3c', '#8fbf55'],   // verger
+];
+function bakeTrees(g, S, x0, y0, x1, y1) {
+  const cell = TREE_CELL;
+  const step = S >= 0.9 ? 1 : S >= 0.45 ? 1 : 2;      // vue très lointaine : un arbre sur 4
+  const i0 = Math.floor(x0 / cell), i1 = Math.ceil(x1 / cell), j0 = Math.floor(y0 / cell), j1 = Math.ceil(y1 / cell);
+  const trees = [];
+  for (let j = j0; j <= j1; j += step) for (let i = i0; i <= i1; i += step) { const t = treeAt(i, j); if (t) trees.push(t); }
+  // ombres puis couronnes
+  g.fillStyle = 'rgba(10,25,15,0.33)';
+  for (const t of trees) { const r = t.h * 0.22; g.beginPath(); g.ellipse(t.x + t.h * 0.28, t.y + t.h * 0.28, r * 1.15, r, 0, 0, 7); g.fill(); }
+  for (const t of trees) {
+    const c = TREE_COLORS[t.type], r = t.type === 0 ? t.h * 0.17 : t.h * 0.25;
+    g.fillStyle = c[1]; g.beginPath(); g.arc(t.x, t.y, r, 0, 7); g.fill();
+    if (S >= 0.9) { g.fillStyle = c[2]; g.beginPath(); g.arc(t.x - r * 0.3, t.y - r * 0.3, r * 0.5, 0, 7); g.fill(); }
+  }
+}
+
+/* =====================================================================
+ * 9. BÂTIMENTS — style savoyard (crépi clair, bois, toits sombres)
+ * ===================================================================== */
+const FACADES = ['#efe6d2', '#e8d6b0', '#f2dcc2', '#ead9a6', '#dcd4c4', '#f3ece0', '#e4c49a', '#efd3b8'];
+const ROOFS_TILE = ['#7d4a36', '#8a5440', '#6e3f2f', '#93604a'];
+const ROOFS_SLATE = ['#4c4f55', '#5a5c60', '#43464c', '#615c58'];
+const WOOD = ['#8a5a36', '#7a4e2e', '#99683f'];
+function bStyle(b) {
+  const s = b.seed, kind = World.M.meta.buildings[b.kind];
+  let wall = FACADES[(s * 8) | 0], roof = (s * 13 % 1) < 0.55 ? ROOFS_SLATE[(s * 37 % 1) * 4 | 0] : ROOFS_TILE[(s * 53 % 1) * 4 | 0], upper = null;
+  if (kind === 'chalet' || kind === 'farm') { upper = WOOD[(s * 3) | 0]; roof = ROOFS_SLATE[(s * 17 % 1) * 4 | 0]; }
+  if (kind === 'industrial' || kind === 'commercial') { wall = ['#c9c6bd', '#b9b4aa', '#d4cfc3'][(s * 3) | 0]; roof = '#8b8d8e'; }
+  if (kind === 'church') { wall = '#ece3cf'; roof = '#4a4d52'; }
+  if (kind === 'castle') { wall = '#d8ccb3'; roof = '#55524f'; }
+  if (kind === 'shed') { wall = WOOD[(s * 3) | 0]; roof = '#6d6a66'; }
+  return { wall, roof, upper };
+}
+// toits aplatis pour les vues lointaines
+function bakeBuildings(g, S, x0, y0, x1, y1) {
+  const M = World.M, ids = World.query('blds', x0, y0, x1, y1);
+  g.fillStyle = 'rgba(15,20,25,0.32)';
+  for (const id of ids) { const b = M.blds[id], o = b.h * 0.45; g.save(); g.translate(o, o); g.beginPath(); tracePath(g, b.pts, true); g.fill(); g.restore(); }
+  for (const id of ids) {
+    const b = M.blds[id], st = bStyle(b);
+    g.fillStyle = st.roof; g.beginPath(); tracePath(g, b.pts, true); g.fill();
+    if (S >= 0.9) { g.strokeStyle = 'rgba(255,240,220,0.25)'; g.lineWidth = 1 / S; g.stroke(); }
+  }
+}
+// boîte orientée (axe du plus long côté) — pour poser un toit à deux pans
+function obb(pts) {
+  let best = 0, ux = 1, uy = 0;
+  for (let i = 0; i < pts.length; i += 2) {
+    const j = (i + 2) % pts.length, dx = pts[j] - pts[i], dy = pts[j + 1] - pts[i + 1], l = dx * dx + dy * dy;
+    if (l > best) { best = l; const n = Math.sqrt(l); ux = dx / n; uy = dy / n; }
+  }
+  let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
+  for (let i = 0; i < pts.length; i += 2) { const u = pts[i] * ux + pts[i + 1] * uy, v = -pts[i] * uy + pts[i + 1] * ux; u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v); }
+  return { ux, uy, u0, u1, v0, v1 };
+}
+function polyArea(pts) { let a = 0; for (let i = 0, n = pts.length; i < n; i += 2) { const j = (i + 2) % n; a += pts[i] * pts[j + 1] - pts[j] * pts[i + 1]; } return a / 2; }
+
+/* =====================================================================
+ * 10. CAMÉRA (vue de dessus inclinée, rotation libre)
+ * ===================================================================== */
+const Cam = {
+  x: 0, y: 0, zoom: 1.5, rot: 0, W: 480, H: 270,
+  get cs() { return Math.cos(this.rot); }, get sn() { return Math.sin(this.rot); },
+  toScreen(x, y) { const dx = x - this.x, dy = y - this.y, c = this.cs, s = this.sn; return [(dx * c - dy * s) * this.zoom + this.W / 2, (dx * s + dy * c) * this.zoom + this.H / 2]; },
+  toWorld(sx, sy) { const dx = (sx - this.W / 2) / this.zoom, dy = (sy - this.H / 2) / this.zoom, c = this.cs, s = this.sn; return [this.x + dx * c + dy * s, this.y - dx * s + dy * c]; },
+  apply(g) { const c = this.cs * this.zoom, s = this.sn * this.zoom; g.setTransform(c, s, -s, c, this.W / 2 - (this.x * c - this.y * s), this.H / 2 - (this.x * s + this.y * c)); },
+  viewBox(padTop = 0) {
+    const pts = [this.toWorld(0, -padTop), this.toWorld(this.W, -padTop), this.toWorld(0, this.H), this.toWorld(this.W, this.H)];
+    return [Math.min(...pts.map(p => p[0])), Math.min(...pts.map(p => p[1])), Math.max(...pts.map(p => p[0])), Math.max(...pts.map(p => p[1]))];
+  },
+};
+
+/* =====================================================================
+ * 11. RENDU D'UNE IMAGE
+ * ===================================================================== */
+const cv = document.getElementById('game'), ctx = cv.getContext('2d', { alpha: false });
+const lv = document.getElementById('labels'), lctx = lv.getContext('2d');
+let shadowCv = mkCanvas(1, 1), shadowCtx = shadowCv.getContext('2d');
+let time = 0, showLabels = true, showHud = true, debug = false;
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const scale = Math.max(1, Math.round(innerHeight / CFG.targetH));
+  Cam.W = Math.ceil(innerWidth / scale); Cam.H = Math.ceil(innerHeight / scale);
+  cv.width = Cam.W; cv.height = Cam.H;
+  lv.width = innerWidth * dpr; lv.height = innerHeight * dpr; lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  shadowCv = mkCanvas(Cam.W, Cam.H); shadowCtx = shadowCv.getContext('2d');
+  if (!Tex.wave) buildTextures(ctx);
+}
+
+function levelFor(zoom) { if (zoom >= 2.4) return -1;   /* niveau fin, 4 px/m, pour la conduite */
+  if (zoom >= CFG.liveZoom) return 0; return clamp(Math.floor(1 - Math.log2(zoom * 1.15)), 1, CFG.maxLevel); }
+
+function drawWater() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#2a6b88'; ctx.fillRect(0, 0, Cam.W, Cam.H);
+  if (Cam.zoom < 0.08) return;
+  // deux couches de vaguelettes qui dérivent, calées sur le monde
+  Cam.apply(ctx);
+  const [x0, y0, x1, y1] = Cam.viewBox();
+  const sc = Math.max(0.5, 1 / Cam.zoom);
+  for (const [dx, dy, a, s] of [[time * 1.3, time * 0.6, 0.55, 1], [-time * 0.9, time * 1.1, 0.35, 1.7]]) {
+    const m = new DOMMatrix().translateSelf(dx, dy).scaleSelf(sc * s, sc * s); Tex.wave.setTransform(m);
+    ctx.globalAlpha = a; ctx.fillStyle = Tex.wave; ctx.fillRect(x0 - 10, y0 - 10, x1 - x0 + 20, y1 - y0 + 20);
+  }
+  ctx.globalAlpha = 1;
+  // reflets scintillants
+  if (Cam.zoom >= 0.5) {
+    const cell = 9; ctx.fillStyle = 'rgba(255,255,240,0.8)';
+    for (let j = Math.floor(y0 / cell); j <= y1 / cell; j++) for (let i = Math.floor(x0 / cell); i <= x1 / cell; i++) {
+      const h = hash2(i, j); const ph = Math.sin(time * 2.2 + h * 40);
+      if (ph > 0.93) ctx.fillRect(i * cell + h * cell, j * cell + hash2(j, i) * cell, 1.2 / Cam.zoom * 1.5, 1 / Cam.zoom);
+    }
+  }
+}
+
+function drawGround() {
+  const L = levelFor(Cam.zoom), S = Ground.pxPerM(L), size = CFG.chunkPx / S;
+  const [x0, y0, x1, y1] = Cam.viewBox();
+  const i0 = Math.max(0, Math.floor(x0 / size)), i1 = Math.min(Math.floor(World.W / size), Math.floor(x1 / size));
+  const j0 = Math.max(0, Math.floor(y0 / size)), j1 = Math.min(Math.floor(World.H / size), Math.floor(y1 / size));
+  Cam.apply(ctx);
+  ctx.imageSmoothingEnabled = Cam.zoom < S * 0.98;
+  const missing = [];
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    const c = Ground.get(L, i, j);
+    if (c) { ctx.drawImage(c, i * size, j * size, size + 0.6 / Cam.zoom, size + 0.6 / Cam.zoom); continue; }
+    missing.push([i, j]);
+    // repli : un niveau plus grossier déjà prêt
+    for (let PL = L + 1; PL <= CFG.maxLevel; PL++) {
+      const ps = CFG.chunkPx / Ground.pxPerM(PL), pi = Math.floor(i * size / ps), pj = Math.floor(j * size / ps), pc = Ground.get(PL, pi, pj);
+      if (!pc) continue;
+      const sx = (i * size - pi * ps) / ps * CFG.chunkPx, sy = (j * size - pj * ps) / ps * CFG.chunkPx, sw = size / ps * CFG.chunkPx;
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(pc, sx, sy, sw, sw, i * size, j * size, size + 0.6 / Cam.zoom, size + 0.6 / Cam.zoom);
+      ctx.imageSmoothingEnabled = Cam.zoom < S * 0.98;
+      break;
+    }
+  }
+  // génération des blocs manquants, les plus proches du centre d'abord
+  const cx = Cam.x / size - 0.5, cy = Cam.y / size - 0.5;
+  missing.sort((a, b) => Math.hypot(a[0] - cx, a[1] - cy) - Math.hypot(b[0] - cx, b[1] - cy));
+  const t0 = performance.now();
+  for (const [i, j] of missing) { Ground.ensure(L, i, j); if (performance.now() - t0 > CFG.chunkBudgetMs) break; }
+  ctx.imageSmoothingEnabled = false;
+}
+
+/* --- objets en volume : arbres et bâtiments, triés de l'arrière vers l'avant --- */
+const spriteCache = new Map();
+function treeSprite(type, v, hpx) {
+  const key = type + ':' + v + ':' + hpx; let s = spriteCache.get(key);
+  if (s) return s;
+  const col = TREE_COLORS[type];
+  const crownW = Math.max(2, Math.round(type === 0 ? hpx * 0.62 : hpx * 0.95)), W = crownW + 2, H = hpx + 2;
+  const c = mkCanvas(W, H), g = c.getContext('2d'), cx = W / 2;
+  if (type === 0) {
+    // sapin : étages de triangles, côté nord-ouest éclairé
+    const tiers = Math.max(2, Math.min(5, Math.round(hpx / 6)));
+    g.fillStyle = '#4a3322'; g.fillRect(cx - 0.5, H - Math.max(2, hpx * 0.12), 1, Math.max(2, hpx * 0.12));
+    for (let t = 0; t < tiers; t++) {
+      const yb = H - 1 - hpx * 0.1 - t * (hpx * 0.82 / tiers), w = crownW * (1 - t / (tiers + 0.6)) / 2, ht = hpx * 0.9 / tiers * 1.5;
+      g.fillStyle = col[0]; g.beginPath(); g.moveTo(cx - w, yb); g.lineTo(cx + w, yb); g.lineTo(cx, yb - ht); g.fill();
+      g.fillStyle = col[1]; g.beginPath(); g.moveTo(cx - w, yb); g.lineTo(cx + w * 0.15, yb - 1); g.lineTo(cx, yb - ht); g.fill();
+      if (hpx > 10) { g.fillStyle = col[2]; g.fillRect(Math.round(cx - w * 0.5), Math.round(yb - ht * 0.35), 1, 1); }
+    }
+  } else {
+    // feuillu / buisson / verger : grappes de boules
+    const th = type === 3 ? 0 : Math.max(1, hpx * 0.28);
+    if (th) { g.fillStyle = '#5a3d27'; g.fillRect(cx - 0.6, H - 1 - th, 1.2, th); }
+    const R = crownW / 2, cy = H - 1 - th - R * 0.85;
+    const blobs = [[0, 0, 1], [-0.45, 0.15, 0.62], [0.45, 0.18, 0.6], [0.05, -0.4, 0.62]];
+    for (const [bx, by, br] of blobs) { g.fillStyle = col[0]; g.beginPath(); g.arc(cx + bx * R, cy + by * R, br * R, 0, 7); g.fill(); }
+    for (const [bx, by, br] of blobs) { g.fillStyle = col[1]; g.beginPath(); g.arc(cx + bx * R - br * R * 0.15, cy + by * R - br * R * 0.18, br * R * 0.78, 0, 7); g.fill(); }
+    if (R > 2) for (const [bx, by, br] of blobs) { g.fillStyle = col[2]; g.beginPath(); g.arc(cx + bx * R - br * R * 0.38, cy + by * R - br * R * 0.42, br * R * 0.34, 0, 7); g.fill(); }
+  }
+  // variation de teinte légère
+  if (v) { g.globalCompositeOperation = 'source-atop'; g.fillStyle = ['', 'rgba(255,230,120,0.08)', 'rgba(0,30,40,0.1)', 'rgba(140,90,20,0.09)'][v]; g.fillRect(0, 0, W, H); }
+  s = { c, ax: W / 2, ay: H - 1 };
+  spriteCache.set(key, s);
+  if (spriteCache.size > 900) spriteCache.delete(spriteCache.keys().next().value);
+  return s;
+}
+
+function drawObjects() {
+  const z = Cam.zoom, up = CFG.tilt * z, M = World.M;
+  const [x0, y0, x1, y1] = Cam.viewBox(70 * up);
+  const items = [];
+  // arbres
+  const cell = TREE_CELL;
+  for (let j = Math.floor(y0 / cell); j <= y1 / cell; j++) for (let i = Math.floor(x0 / cell); i <= x1 / cell; i++) {
+    const t = treeAt(i, j); if (!t) continue;
+    const [sx, sy] = Cam.toScreen(t.x, t.y);
+    if (sx < -30 || sx > Cam.W + 30 || sy < -10 || sy > Cam.H + t.h * up + 10) continue;
+    items.push({ d: sy, t, sx, sy });
+  }
+  // bâtiments
+  for (const id of World.query('blds', x0, y0, x1, y1)) {
+    const b = M.blds[id], n = b.pts.length / 2, sp = new Float32Array(n * 2);
+    let my = -1e9;
+    for (let i = 0; i < n; i++) { const [sx, sy] = Cam.toScreen(b.pts[2 * i], b.pts[2 * i + 1]); sp[2 * i] = sx; sp[2 * i + 1] = sy; if (sy > my) my = sy; }
+    items.push({ d: my - 0.01, b, sp });
+  }
+  // ombres portées (calque unique, opaque puis fondu)
+  const sg = shadowCtx; sg.setTransform(1, 0, 0, 1, 0, 0); sg.clearRect(0, 0, Cam.W, Cam.H); sg.fillStyle = '#000';
+  const [sdx, sdy] = [0.5 * (Cam.cs - Cam.sn) * z, 0.5 * (Cam.sn + Cam.cs) * z];   // soleil NO → ombre vers SE (monde)
+  for (const it of items) {
+    if (it.t) { const t = it.t, r = (t.type === 0 ? t.h * 0.2 : t.h * 0.27) * z; sg.beginPath(); sg.ellipse(it.sx + sdx * t.h * 0.32, it.sy + sdy * t.h * 0.32, r * 1.05 + t.h * 0.16 * z, r * 0.8, Math.atan2(sdy, sdx), 0, 7); sg.fill(); continue; }
+    const b = it.b, sp = it.sp, n = sp.length / 2, ox = sdx * b.h, oy = sdy * b.h;
+    sg.beginPath(); for (let i = 0; i < n; i++) { const x = sp[2 * i], y = sp[2 * i + 1]; i ? sg.lineTo(x, y) : sg.moveTo(x, y); } sg.fill();
+    sg.beginPath(); for (let i = 0; i < n; i++) { const x = sp[2 * i] + ox, y = sp[2 * i + 1] + oy; i ? sg.lineTo(x, y) : sg.moveTo(x, y); } sg.fill();
+    for (let i = 0; i < n; i++) { const j = (i + 1) % n; sg.beginPath(); sg.moveTo(sp[2 * i], sp[2 * i + 1]); sg.lineTo(sp[2 * j], sp[2 * j + 1]); sg.lineTo(sp[2 * j] + ox, sp[2 * j + 1] + oy); sg.lineTo(sp[2 * i] + ox, sp[2 * i + 1] + oy); sg.fill(); }
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 0.3; ctx.drawImage(shadowCv, 0, 0); ctx.globalAlpha = 1;
+
+  if (mode === 'drive' || Car.x) { const [sx, sy] = Cam.toScreen(Car.x, Car.y); items.push({ d: sy + 0.5, car: true }); }
+  items.sort((a, b) => a.d - b.d);
+  const lfx = -(Cam.cs - Cam.sn) * Math.SQRT1_2, lfy = -(Cam.sn + Cam.cs) * Math.SQRT1_2;   // direction d'où vient la lumière, à l'écran
+  for (const it of items) {
+    if (it.car) { drawCar(up); continue; }
+    if (it.t) { const t = it.t, s = treeSprite(t.type, t.v, Math.max(3, Math.round(t.h * up))); ctx.drawImage(s.c, Math.round(it.sx - s.ax), Math.round(it.sy - s.ay)); continue; }
+    drawBuilding(it.b, it.sp, up, lfx, lfy);
+  }
+  drawParts();
+}
+
+function drawBuilding(b, sp, up, lfx, lfy) {
+  const n = sp.length / 2, H = b.h * up, st = bStyle(b), z = Cam.zoom;
+  const A = (() => { let a = 0; for (let i = 0; i < n; i++) { const j = (i + 1) % n; a += sp[2 * i] * sp[2 * j + 1] - sp[2 * j] * sp[2 * i + 1]; } return a; })();
+  const sgn = A > 0 ? 1 : -1;
+  // murs visibles (normale tournée vers le bas de l'écran)
+  const walls = [];
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n, ex = sp[2 * j] - sp[2 * i], ey = sp[2 * j + 1] - sp[2 * i + 1], l = Math.hypot(ex, ey) || 1;
+    const nx = sgn * ey / l, ny = -sgn * ex / l;
+    if (ny <= 0.02) continue;
+    walls.push({ i, j, nx, ny, m: (sp[2 * i + 1] + sp[2 * j + 1]) / 2, l });
+  }
+  walls.sort((a, b) => a.m - b.m);
+  for (const w of walls) {
+    const lit = 0.74 + 0.3 * (w.nx * lfx + w.ny * lfy);
+    const xi = sp[2 * w.i], yi = sp[2 * w.i + 1], xj = sp[2 * w.j], yj = sp[2 * w.j + 1];
+    ctx.fillStyle = shadeHex(st.wall, lit);
+    ctx.beginPath(); ctx.moveTo(xi, yi); ctx.lineTo(xj, yj); ctx.lineTo(xj, yj - H); ctx.lineTo(xi, yi - H); ctx.closePath(); ctx.fill();
+    if (st.upper && H > 4) {     // étage en bois des chalets/fermes
+      ctx.fillStyle = shadeHex(st.upper, lit);
+      ctx.beginPath(); ctx.moveTo(xi, yi - H * 0.5); ctx.lineTo(xj, yj - H * 0.5); ctx.lineTo(xj, yj - H); ctx.lineTo(xi, yi - H); ctx.closePath(); ctx.fill();
+    }
+    // fenêtres : un rang par étage de 3 m
+    if (z >= 1.4 && w.l > 3 && b.h >= 4) {
+      const floors = Math.max(1, Math.floor(b.h / 3.1)), cols = Math.floor(w.l / (3.2 * z));
+      ctx.fillStyle = lit > 0.95 ? 'rgba(50,60,75,0.75)' : 'rgba(35,40,52,0.8)';
+      for (let f = 0; f < floors; f++) for (let c = 0; c < cols; c++) {
+        const t = (c + 0.5) / cols, hh = (f + 0.55) / (floors + 0.3) * H;
+        const x = xi + (xj - xi) * t, y = yi + (yj - yi) * t - hh;
+        ctx.fillRect(Math.round(x - z * 0.4), Math.round(y - z * 0.6), Math.max(1, Math.round(z * 0.8)), Math.max(1, Math.round(z * 1.1)));
+      }
+    }
+  }
+  // toit
+  const area = Math.abs(polyArea(b.pts));
+  const box = obb(b.pts), bw = box.v1 - box.v0, bl = box.u1 - box.u0;
+  const pitched = !b.flat && area < 900 && area / (bw * bl) > 0.72 && World.M.meta.buildings[b.kind] !== 'industrial' && World.M.meta.buildings[b.kind] !== 'commercial';
+  const top = (u, v, h) => { const wx = u * box.ux - v * box.uy, wy = u * box.uy + v * box.ux, [sx, sy] = Cam.toScreen(wx, wy); return [sx, sy - h * up]; };
+  if (pitched) {
+    const ov = 0.6, rh = Math.min(5, bw * 0.38), vm = (box.v0 + box.v1) / 2, u0 = box.u0 - ov, u1 = box.u1 + ov, v0 = box.v0 - ov, v1 = box.v1 + ov;
+    const a0 = top(u0, v0, b.h - 0.3), a1 = top(u1, v0, b.h - 0.3), r0 = top(u0, vm, b.h + rh), r1 = top(u1, vm, b.h + rh), c0 = top(u0, v1, b.h - 0.3), c1 = top(u1, v1, b.h - 0.3);
+    // pignons (triangles de façade)
+    for (const [p, q, r] of [[top(box.u0, box.v0, b.h), top(box.u0, box.v1, b.h), top(box.u0, vm, b.h + rh)], [top(box.u1, box.v0, b.h), top(box.u1, box.v1, b.h), top(box.u1, vm, b.h + rh)]]) {
+      ctx.fillStyle = shadeHex(st.upper || st.wall, 0.86); ctx.beginPath(); ctx.moveTo(...p); ctx.lineTo(...q); ctx.lineTo(...r); ctx.fill();
+    }
+    const planes = [[a0, a1, r1, r0, -1], [c0, c1, r1, r0, 1]];
+    // pan le plus éloigné d'abord
+    planes.sort((P, Q) => (P[0][1] + P[1][1]) - (Q[0][1] + Q[1][1]));
+    for (const [p, q, r, s, side] of planes) {
+      const nwx = -box.uy * side, nwy = box.ux * side;                       // normale du pan (monde)
+      const lit = clamp(0.92 + 0.2 * (-(nwx + nwy) * Math.SQRT1_2), 0.76, 1.12);
+      ctx.fillStyle = shadeHex(st.roof, lit);
+      ctx.beginPath(); ctx.moveTo(...p); ctx.lineTo(...q); ctx.lineTo(...r); ctx.lineTo(...s); ctx.closePath(); ctx.fill();
+    }
+    ctx.strokeStyle = shadeHex(st.roof, 1.35); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(...r0); ctx.lineTo(...r1); ctx.stroke();
+  } else {
+    ctx.fillStyle = shadeHex(st.roof, 1.0);
+    ctx.beginPath(); for (let i = 0; i < n; i++) { const x = sp[2 * i], y = sp[2 * i + 1] - H; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = shadeHex(st.roof, 1.25); ctx.lineWidth = 1; ctx.stroke();
+  }
+  // clocher des églises
+  if (World.M.meta.buildings[b.kind] === 'church' && area > 120) {
+    const tw = Math.min(6, bw * 0.6) / 2, uc = box.u1 - tw - 0.5, vm = (box.v0 + box.v1) / 2, th = b.h + 14;
+    const q = [top(uc - tw, vm + tw, 0), top(uc + tw, vm + tw, 0), top(uc + tw, vm + tw, th), top(uc - tw, vm + tw, th)];
+    ctx.fillStyle = shadeHex(st.wall, 0.92); ctx.beginPath(); q.forEach((p, i) => i ? ctx.lineTo(...p) : ctx.moveTo(...p)); ctx.fill();
+    const t = [top(uc - tw, vm - tw, th), top(uc + tw, vm - tw, th), top(uc + tw, vm + tw, th), top(uc - tw, vm + tw, th)], apex = top(uc, vm, th + 9);
+    ctx.fillStyle = '#3e4146'; ctx.beginPath(); ctx.moveTo(...t[3]); ctx.lineTo(...t[2]); ctx.lineTo(...apex); ctx.fill();
+    ctx.fillStyle = '#5a5e64'; ctx.beginPath(); ctx.moveTo(...t[3]); ctx.lineTo(...t[0]); ctx.lineTo(...apex); ctx.fill();
+  }
+}
+
+/* --- noms de lieux sur le calque haute résolution --- */
+function drawLabels() {
+  lctx.clearRect(0, 0, innerWidth, innerHeight);
+  if (!showLabels) return;
+  const k = innerWidth / Cam.W, z = Cam.zoom;
+  const show = { city: 0, town: 0, village: 0.06, suburb: 0.12, pass: 0.05, peak: 0.08, hamlet: 0.35, quarter: 0.5, neighbourhood: 0.8 };
+  lctx.textAlign = 'center'; lctx.lineJoin = 'round';
+  for (const p of World.M.meta.pois) {
+    const m = show[p.k]; if (m === undefined || z < m) continue;
+    const [sx, sy] = Cam.toScreen(p.x, p.y); if (sx < -50 || sy < -20 || sx > Cam.W + 50 || sy > Cam.H + 20) continue;
+    const X = sx * k, Y = sy * k;
+    let txt = p.n, size = p.k === 'city' || p.k === 'town' ? 17 : p.k === 'village' ? 14 : 12;
+    if (p.k === 'pass' || p.k === 'peak') {
+      lctx.fillStyle = p.k === 'pass' ? '#ffd36b' : '#f4ecd8';
+      lctx.beginPath(); lctx.moveTo(X, Y - 6); lctx.lineTo(X + 5, Y + 3); lctx.lineTo(X - 5, Y + 3); lctx.closePath();
+      lctx.strokeStyle = '#1b1b1b'; lctx.lineWidth = 2; lctx.stroke(); lctx.fill();
+      if (p.e) txt += ' ' + p.e + ' m';
+    }
+    lctx.font = `${p.k === 'city' || p.k === 'town' ? 'bold ' : ''}${size}px ui-monospace,Menlo,Consolas,monospace`;
+    lctx.strokeStyle = 'rgba(20,20,20,0.85)'; lctx.lineWidth = 3.5; lctx.strokeText(txt, X, Y - 9);
+    lctx.fillStyle = p.k === 'pass' ? '#ffd36b' : '#fbf5e6'; lctx.fillText(txt, X, Y - 9);
+  }
+}
+
+/* =====================================================================
+ * 12. ENTRÉES — clavier AZERTY/QWERTY, souris, tactile, manette
+ * ===================================================================== */
+const keys = new Set(), keyChars = new Set();   // codes physiques + caractères (pour + et − en AZERTY)
+addEventListener('keydown', e => {
+  keys.add(e.code); keyChars.add(e.key);
+  if (e.key === '-' || e.key === '+') return;
+  if (e.code === 'KeyH') showHud = !showHud;
+  if (e.code === 'KeyL') showLabels = !showLabels;
+  if (e.code === 'KeyF') debug = !debug;
+  if (e.code === 'KeyR') { if (mode === 'drive') respawn(); else Cam.rot = 0; }
+  if (e.code === 'KeyV') setMode(mode === 'drive' ? 'free' : 'drive');
+  if (e.code === 'KeyC') camFollowRot = !camFollowRot;
+  if (/^Digit[1-9]$/.test(e.code)) teleport(+e.code.slice(5) - 1);
+  if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+});
+addEventListener('keyup', e => { keys.delete(e.code); keyChars.delete(e.key); });
+addEventListener('blur', () => { keys.clear(); keyChars.clear(); });
+const k = c => keys.has(c);
+// glisser-déplacer à la souris, molette pour zoomer
+let drag = null;
+cv.addEventListener('mousedown', e => { if (mode === 'free') drag = { x: e.clientX, y: e.clientY }; });
+addEventListener('mouseup', () => drag = null);
+addEventListener('mousemove', e => {
+  if (!drag) return; const sc = Cam.W / innerWidth;
+  panScreen(-(e.clientX - drag.x) * sc, -(e.clientY - drag.y) * sc); drag = { x: e.clientX, y: e.clientY };
+});
+cv.addEventListener('wheel', e => { e.preventDefault(); if (mode === 'drive') { camZoomBias = clamp(camZoomBias * Math.exp(-e.deltaY * 0.001), 0.45, 1.4); return; } zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX * Cam.W / innerWidth, e.clientY * Cam.H / innerHeight); }, { passive: false });
+// tactile : 1 doigt = déplacer, 2 doigts = zoom + rotation
+let touches = null;
+const tlist = e => [...e.touches].map(t => ({ x: t.clientX * Cam.W / innerWidth, y: t.clientY * Cam.H / innerHeight }));
+cv.addEventListener('touchstart', e => { touches = tlist(e); e.preventDefault(); if (mode === 'drive') document.getElementById('touch').classList.add('on'); }, { passive: false });
+cv.addEventListener('touchend', e => { touches = tlist(e); });
+cv.addEventListener('touchmove', e => {
+  e.preventDefault(); const t = tlist(e);
+  if (mode === 'drive') { touches = t; return; }
+  if (touches && t.length === 1 && touches.length === 1) panScreen(touches[0].x - t[0].x, touches[0].y - t[0].y);
+  if (touches && t.length === 2 && touches.length === 2) {
+    const d0 = Math.hypot(touches[0].x - touches[1].x, touches[0].y - touches[1].y), d1 = Math.hypot(t[0].x - t[1].x, t[0].y - t[1].y);
+    const a0 = Math.atan2(touches[1].y - touches[0].y, touches[1].x - touches[0].x), a1 = Math.atan2(t[1].y - t[0].y, t[1].x - t[0].x);
+    zoomAt(d1 / d0, (t[0].x + t[1].x) / 2, (t[0].y + t[1].y) / 2); Cam.rot += a1 - a0;
+  }
+  touches = t;
+}, { passive: false });
+function panScreen(dx, dy) { const c = Cam.cs, s = Cam.sn, z = Cam.zoom; Cam.x += (dx * c + dy * s) / z; Cam.y += (-dx * s + dy * c) / z; clampCam(); }
+function zoomAt(f, sx, sy) {
+  const [wx, wy] = Cam.toWorld(sx, sy);
+  Cam.zoom = clamp(Cam.zoom * f, CFG.zoomMin, CFG.zoomMax);
+  const [nx, ny] = Cam.toWorld(sx, sy); Cam.x += wx - nx; Cam.y += wy - ny; clampCam();
+}
+function clampCam() { Cam.x = clamp(Cam.x, 0, World.W); Cam.y = clamp(Cam.y, 0, World.H); }
+function updateInput(dt) {
+  let dx = 0, dy = 0;
+  if (k('KeyW') || k('ArrowUp')) dy -= 1;       // Z en AZERTY = KeyW (code physique)
+  if (k('KeyS') || k('ArrowDown')) dy += 1;
+  if (k('KeyA') || k('ArrowLeft')) dx -= 1;     // Q en AZERTY = KeyA
+  if (k('KeyD') || k('ArrowRight')) dx += 1;
+  if (k('KeyQ')) Cam.rot += 1.2 * dt;           // A en AZERTY = KeyQ
+  if (k('KeyE')) Cam.rot -= 1.2 * dt;
+  if (k('Equal') || k('NumpadAdd') || k('PageUp') || keyChars.has('+')) zoomAt(Math.exp(1.6 * dt), Cam.W / 2, Cam.H / 2);
+  if (k('NumpadSubtract') || k('PageDown') || keyChars.has('-')) zoomAt(Math.exp(-1.6 * dt), Cam.W / 2, Cam.H / 2);
+  // manette
+  const gp = navigator.getGamepads ? [...navigator.getGamepads()].find(p => p) : null;
+  if (gp) {
+    const dz = v => Math.abs(v) < 0.15 ? 0 : v;
+    dx += dz(gp.axes[0]); dy += dz(gp.axes[1]);
+    Cam.rot -= dz(gp.axes[2] || 0) * 1.5 * dt;
+    zoomAt(Math.exp(-dz(gp.axes[3] || 0) * 1.8 * dt), Cam.W / 2, Cam.H / 2);
+  }
+  // vitesse : la moitié de la largeur de l'écran par seconde, quel que soit le zoom
+  if (dx || dy) { const v = Cam.W * 0.5 * dt * (k('ShiftLeft') || k('ShiftRight') ? 3 : 1); panScreen(dx * v, dy * v); }
+}
+
+/* =====================================================================
+ * 12 bis. CONDUITE — voiture arcade, surfaces, collisions, effets
+ * ---------------------------------------------------------------------
+ *  Pas fixe de 1/120 s. Repère local de la voiture : vf (avant), vl (côté).
+ *  Adhérence en deux états : accroche → glisse (dérive), avec hystérésis.
+ * ===================================================================== */
+const SURF = {   // grip : adhérence latérale, vmax : facteur de vitesse max, roll : résistance, fx : effet visuel
+  asphalt: { n: 'asphalte', grip: 1.0, vmax: 1.0, roll: 0.012, fx: 'smoke' },
+  pave:    { n: 'pavés', grip: 0.86, vmax: 0.85, roll: 0.02, fx: 'smoke' },
+  dirt:    { n: 'terre', grip: 0.68, vmax: 0.78, roll: 0.035, fx: 'dust', dust: '#b39a72' },
+  grass:   { n: 'herbe', grip: 0.55, vmax: 0.55, roll: 0.07, fx: 'dust', dust: '#7f9a4e' },
+  forest:  { n: 'sous-bois', grip: 0.5, vmax: 0.38, roll: 0.12, fx: 'dust', dust: '#5d6b3c' },
+  sand:    { n: 'sable', grip: 0.45, vmax: 0.45, roll: 0.14, fx: 'dust', dust: '#e2d2a0' },
+  rock:    { n: 'rocaille', grip: 0.62, vmax: 0.55, roll: 0.06, fx: 'dust', dust: '#a29d93' },
+  urban:   { n: 'trottoir', grip: 0.8, vmax: 0.7, roll: 0.03, fx: 'dust', dust: '#b9b394' },
+  water:   { n: 'eau', grip: 0.25, vmax: 0.15, roll: 0.6, fx: 'splash' },
+};
+let SURF_BY_CLASS = [];
+function initSurfaces() {
+  const map = { meadow: 'grass', farm: 'grass', urban: 'urban', industrial: 'urban', park: 'grass', scrub: 'grass', grass: 'grass', orchard: 'grass',
+    wetland: 'grass', forest_broad: 'forest', forest_needle: 'forest', forest_mixed: 'forest', rock: 'rock', scree: 'rock', beach: 'sand',
+    pitch: 'grass', parking: 'asphalt', water: 'water', pier: 'pave' };
+  SURF_BY_CLASS = World.M.meta.land.map(n => SURF[map[n] || 'grass']);
+}
+function surfaceAt(x, y) {
+  const c = World.landAt(x, y);
+  if (c === 250) return SURF.asphalt; if (c === 252) return SURF.dirt; if (c === 253) return SURF.pave;
+  if (c === 251) return SURF.urban;
+  return SURF_BY_CLASS[c] || SURF.grass;
+}
+
+const CAR_SPEC = {   // voiture de départ : petite berlinette nerveuse
+  name: 'Berlinette', color: '#e8a33a', len: 4.3, wid: 1.85, wheelbase: 2.5,
+  accel: 8.5, vmax: 50, brake: 12, reverse: 11, steer: 0.62,
+};
+const Car = {
+  x: 0, y: 0, a: 0, vx: 0, vy: 0, w: 0, steer: 0, drift: false, boost: 1, boosting: false,
+  surf: SURF.asphalt, inWater: 0, hit: 0, spec: CAR_SPEC, sprite: null, speed: 0, vf: 0, vl: 0, road: '',
+};
+let mode = 'drive', camFollowRot = false, camZoomBias = 1;
+const PHYS_DT = 1 / 120;
+let physAcc = 0;
+
+/* --- entrées de conduite (clavier AZERTY = codes physiques, manette, tactile) --- */
+const touchKeys = new Set();
+function driveInput() {
+  const kb = c => keys.has(c) || touchKeys.has(c);
+  let thr = (kb('KeyW') || kb('ArrowUp')) ? 1 : 0, brk = (kb('KeyS') || kb('ArrowDown')) ? 1 : 0;
+  let st = ((kb('KeyD') || kb('ArrowRight')) ? 1 : 0) - ((kb('KeyA') || kb('ArrowLeft')) ? 1 : 0);
+  let hb = kb('Space'), bo = kb('ShiftLeft') || kb('ShiftRight');
+  const gp = navigator.getGamepads ? [...navigator.getGamepads()].find(p => p) : null;
+  if (gp) {
+    const ax = gp.axes[0] || 0; if (Math.abs(ax) > 0.12) st = clamp(st + ax, -1, 1);
+    const b = i => gp.buttons[i] ? gp.buttons[i].value : 0;
+    thr = Math.max(thr, b(7), b(0)); brk = Math.max(brk, b(6)); hb = hb || b(2) > 0.5 || b(5) > 0.5; bo = bo || b(1) > 0.5 || b(4) > 0.5;
+  }
+  return { thr, brk, st, hb, bo };
+}
+
+/* --- physique : un pas fixe --- */
+function carStep(dt, inp) {
+  const C = Car, P = C.spec, ca = Math.cos(C.a), sa = Math.sin(C.a);
+  let vf = C.vx * ca + C.vy * sa, vl = -C.vx * sa + C.vy * ca;
+  const S = C.surf = surfaceAt(C.x, C.y);
+  // direction : suit l'entrée, se recentre toute seule
+  const target = inp.st;
+  C.steer += clamp(target - C.steer, -(target ? 4.5 : 7) * dt, (target ? 4.5 : 7) * dt);
+  // moteur, frein, marche arrière
+  const boosting = C.boosting = inp.bo && C.boost > 0.02 && vf > -1;
+  const vmax = P.vmax * S.vmax * (boosting ? 1.25 : 1);
+  let af = 0;
+  if (inp.thr) af += P.accel * inp.thr * Math.max(0, 1 - Math.pow(Math.max(vf, 0) / vmax, 2)) * (0.5 + 0.5 * S.grip) + (boosting ? 4 : 0);
+  if (inp.brk) { if (vf > 0.8) af -= P.brake * inp.brk * (0.45 + 0.55 * S.grip); else if (vf > -P.reverse) af -= 5 * inp.brk; }
+  if (inp.hb) af -= Math.sign(vf) * 3.5;
+  if (boosting) C.boost = Math.max(0, C.boost - 0.33 * dt); else C.boost = Math.min(1, C.boost + (C.drift ? 0.3 : 0.1) * dt);
+  // pente : la gravité tire le long de la voiture
+  const g = 9.81, dz = (World.alt(C.x + ca * 3, C.y + sa * 3) - World.alt(C.x - ca * 3, C.y - sa * 3)) / 6;
+  af -= g * clamp(dz, -0.35, 0.35) * 0.9;
+  // résistance de roulement + traînée, au-delà de vmax on ralentit fort (herbe, eau…)
+  af -= Math.sign(vf) * (S.roll * g + 0.0009 * vf * vf);
+  if (vf > vmax) af -= (vf - vmax) * 2.2;
+  vf += af * dt;
+  if (!inp.thr && !inp.brk && Math.abs(vf) < 0.25) vf = 0;
+  // adhérence latérale : deux états avec hystérésis (accroche / glisse)
+  const latMax = S.grip * g * 1.15 * (inp.hb ? 0.35 : 1);
+  if (!C.drift && (Math.abs(vl) > 3.2 || (inp.hb && Math.abs(vf) > 8))) C.drift = true;
+  if (C.drift && Math.abs(vl) < 2 && !inp.hb) C.drift = false;
+  const gripNow = latMax * (C.drift ? 0.68 : 1);
+  vl -= clamp(vl, -gripNow * dt, gripNow * dt);
+  // lacet : modèle bicyclette, braquage réduit avec la vitesse ; en dérive, la voiture pivote plus librement
+  const maxSteer = P.steer / (1 + Math.abs(vf) / 20);
+  let wTarget = vf * Math.tan(C.steer * maxSteer) / P.wheelbase;
+  if (C.drift) wTarget *= 1.2;
+  if (inp.hb && Math.abs(vf) > 5) wTarget += C.steer * 1.0 * Math.sign(vf);
+  const wRate = C.drift ? 3.2 : 9 * S.grip + 2;
+  // arcade : hors frein à main, la voiture se réaligne d'elle-même sur sa trajectoire (sortie de dérive propre)
+  if (C.drift && !inp.hb && vf > 3) wTarget += Math.atan2(vl, vf) * 2.4 * (1 - Math.abs(C.steer) * 0.6);
+  C.w += (wTarget - C.w) * Math.min(1, wRate * dt);
+  C.a += C.w * dt;
+  // retour au repère monde
+  const na = Math.cos(C.a), nb = Math.sin(C.a);
+  // en dérive, une partie de la vitesse avant devient latérale (la voiture glisse dans sa trajectoire)
+  C.vx = vf * ca - vl * sa; C.vy = vf * sa + vl * ca;
+  if (!C.drift) { const sp = vf; C.vx = lerp(C.vx, sp * na - vl * nb, 0.9); C.vy = lerp(C.vy, sp * nb + vl * na, 0.9); }
+  C.x += C.vx * dt; C.y += C.vy * dt;
+  C.vf = vf; C.vl = vl; C.speed = Math.hypot(C.vx, C.vy);
+  collide(dt);
+  // eau : on s'enfonce, puis retour sur la route
+  if (S === SURF.water) { C.inWater += dt; if (C.inWater > 1.6) respawn(); } else C.inWater = 0;
+  if (C.x < 2 || C.y < 2 || C.x > World.W - 2 || C.y > World.H - 2) { C.x = clamp(C.x, 2, World.W - 2); C.y = clamp(C.y, 2, World.H - 2); C.vx *= -0.3; C.vy *= -0.3; }
+  if (C.hit > 0) C.hit -= dt;
+  effects(dt, inp);
+}
+
+/* --- collisions : deux cercles (avant / arrière) contre bâtiments et arbres --- */
+function collide() {
+  const C = Car, ca = Math.cos(C.a), sa = Math.sin(C.a), R = C.spec.wid * 0.5, off = C.spec.len * 0.27;
+  const M = World.M;
+  for (const side of [1, -1]) {
+    let cx = C.x + ca * off * side, cy = C.y + sa * off * side;
+    let best = null;
+    for (const id of World.query('blds', cx - 4, cy - 4, cx + 4, cy + 4)) {
+      const p = M.blds[id].pts, n = p.length / 2;
+      let inside = false, md = 1e9, nx = 0, ny = 0;
+      for (let i = 0, j = n - 1; i < n; j = i++) {
+        const xi = p[2 * i], yi = p[2 * i + 1], xj = p[2 * j], yj = p[2 * j + 1];
+        if ((yi > cy) !== (yj > cy) && cx < (xj - xi) * (cy - yi) / (yj - yi) + xi) inside = !inside;
+        const ex = xj - xi, ey = yj - yi, L2 = ex * ex + ey * ey || 1, u = clamp(((cx - xi) * ex + (cy - yi) * ey) / L2, 0, 1);
+        const qx = xi + ex * u, qy = yi + ey * u, d = Math.hypot(cx - qx, cy - qy);
+        if (d < md) { md = d; nx = cx - qx; ny = cy - qy; }
+      }
+      if (!inside && md >= R) continue;
+      const l = Math.hypot(nx, ny) || 1; nx /= l; ny /= l;
+      if (inside) { nx = -nx; ny = -ny; }
+      const pen = inside ? md + R : R - md;
+      if (!best || pen > best.pen) best = { pen, nx, ny };
+    }
+    // arbres (troncs) des cellules voisines
+    const tc = TREE_CELL, i0 = Math.floor((cx - 3) / tc), i1 = Math.floor((cx + 3) / tc), j0 = Math.floor((cy - 3) / tc), j1 = Math.floor((cy + 3) / tc);
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const t = treeAt(i, j); if (!t || t.type === 3 || t.type === 4 && t.h < 3) continue;
+      const tr = t.type === 3 ? 0 : 0.45, dx = cx - t.x, dy = cy - t.y, d = Math.hypot(dx, dy);
+      if (d < R + tr && d > 1e-3) { const pen = R + tr - d; if (!best || pen > best.pen) best = { pen, nx: dx / d, ny: dy / d }; }
+    }
+    if (!best) continue;
+    C.x += best.nx * best.pen; C.y += best.ny * best.pen;
+    const vn = C.vx * best.nx + C.vy * best.ny;
+    if (vn < 0) {
+      // on retire la composante qui rentre dans l'obstacle (+ petit rebond si choc) : la voiture glisse le long du mur
+      const e = -vn > 4 ? 0.3 : 0;
+      C.vx -= (1 + e) * vn * best.nx; C.vy -= (1 + e) * vn * best.ny;
+      if (-vn > 4) { C.vx *= 0.85; C.vy *= 0.85; C.w *= 0.5; }
+      if (-vn > 6) { C.hit = Math.min(0.4, -vn / 40); shake = Math.max(shake, Math.min(5, -vn / 5)); burst(cx - best.nx * R, cy - best.ny * R, 8, '#d9d2c3', 3); }
+    }
+  }
+}
+
+/* --- retour sur la route la plus proche (touche R, chute dans le lac) --- */
+const DRIVABLE = rt => rt <= 10;   // jusqu'aux pistes (track) ; pas les sentiers, pistes cyclables, rails
+function nearestRoad(x, y, radius = 400, maxRt = 10) {
+  let best = null;
+  for (const id of World.query('roads', x - radius, y - radius, x + radius, y + radius)) {
+    const r = World.M.roads[id]; if (!DRIVABLE(r.rt) || r.rt > maxRt || r.flags & 4) continue;
+    const p = r.pts;
+    for (let i = 0; i + 3 < p.length; i += 2) {
+      const ax = p[i], ay = p[i + 1], ex = p[i + 2] - ax, ey = p[i + 3] - ay, L2 = ex * ex + ey * ey; if (!L2) continue;
+      const u = clamp(((x - ax) * ex + (y - ay) * ey) / L2, 0, 1), qx = ax + ex * u, qy = ay + ey * u, d = Math.hypot(x - qx, y - qy) + r.rt * 3;
+      if (!best || d < best.d) best = { d, x: qx, y: qy, a: Math.atan2(ey, ex), r };
+    }
+  }
+  return best;
+}
+function placeCar(x, y, a) { Object.assign(Car, { x, y, a, vx: 0, vy: 0, w: 0, steer: 0, drift: false, inWater: 0 }); }
+function respawn(big = false) {
+  const r = (big && nearestRoad(Car.x, Car.y, 600, 4)) || nearestRoad(Car.x, Car.y, 400) || nearestRoad(Car.x, Car.y, 2000);
+  if (!r) return;
+  // garder le sens de la marche si la route est à double sens
+  let a = r.a; if (!(r.r.flags & 1) && Math.cos(a - Car.a) < 0) a += Math.PI;
+  placeCar(r.x, r.y, a); flash = 0.6;
+}
+
+/* --- effets : traces de pneus, fumée, poussière, éclaboussures --- */
+const skids = [], parts = [];
+let lastSkid = null, shake = 0, flash = 0;
+function wheelPos(fx, fy) { const ca = Math.cos(Car.a), sa = Math.sin(Car.a), h = Car.spec.len * 0.32 * fx, w = Car.spec.wid * 0.42 * fy; return [Car.x + ca * h - sa * w, Car.y + sa * h + ca * w]; }
+function effects(dt, inp) {
+  const C = Car, sliding = (C.drift && C.speed > 4) || (inp.brk && C.vf > 12) || (inp.hb && C.speed > 3);
+  if (sliding && C.surf !== SURF.water) {
+    const cur = [wheelPos(-1, -1), wheelPos(-1, 1)];
+    if (lastSkid) for (let k2 = 0; k2 < 2; k2++) {
+      const [a, b] = [lastSkid[k2], cur[k2]];
+      if (Math.hypot(a[0] - b[0], a[1] - b[1]) > 0.25) skids.push({ x1: a[0], y1: a[1], x2: b[0], y2: b[1], t: time, dirt: C.surf.fx === 'dust' });
+    }
+    if (!lastSkid || Math.hypot(cur[0][0] - lastSkid[0][0], cur[0][1] - lastSkid[0][1]) > 0.25) lastSkid = cur;
+    if (skids.length > 2500) skids.splice(0, skids.length - 2500);
+    if (Math.random() < 0.5) { const [wx, wy] = cur[Math.random() < 0.5 ? 0 : 1]; spawnFx(C.surf, wx, wy, 1); }
+  } else lastSkid = null;
+  if (C.surf.fx === 'dust' && C.speed > 7 && Math.random() < C.speed / 60) { const [wx, wy] = wheelPos(-1, Math.random() < 0.5 ? -1 : 1); spawnFx(C.surf, wx, wy, 0.7); }
+  if (C.surf === SURF.water && C.speed > 1.5 && Math.random() < 0.6) spawnFx(C.surf, C.x, C.y, 1.3);
+  if (C.boosting && Math.random() < 0.7) { const [wx, wy] = wheelPos(-1.15, (Math.random() - 0.5) * 0.6); parts.push({ x: wx, y: wy, z: 0.4, vx: -Math.cos(C.a) * 6 + C.vx * 0.5, vy: -Math.sin(C.a) * 6 + C.vy * 0.5, vz: 0.5, life: 0.25, max: 0.25, r: 0.35, col: '#ffcf5a', glow: 1 }); }
+}
+function spawnFx(S, x, y, k2) {
+  const r = () => (Math.random() - 0.5);
+  if (S.fx === 'smoke') parts.push({ x, y, z: 0.2, vx: r() * 1.5, vy: r() * 1.5, vz: 1.2, life: 1.1, max: 1.1, r: 0.6 * k2, grow: 1.6, col: '#d8d8d4' });
+  else if (S.fx === 'dust') parts.push({ x, y, z: 0.2, vx: r() * 2 - Car.vx * 0.1, vy: r() * 2 - Car.vy * 0.1, vz: 1.4, life: 1.4, max: 1.4, r: 0.7 * k2, grow: 2.2, col: S.dust });
+  else if (S.fx === 'splash') for (let i = 0; i < 3; i++) parts.push({ x, y, z: 0.3, vx: r() * 6, vy: r() * 6, vz: 3 + Math.random() * 3, life: 0.7, max: 0.7, r: 0.25, grav: 1, col: '#dff4f6' });
+}
+function burst(x, y, n, col, sp) { for (let i = 0; i < n; i++) parts.push({ x, y, z: 0.5, vx: (Math.random() - 0.5) * sp * 2, vy: (Math.random() - 0.5) * sp * 2, vz: 2 + Math.random() * 2, life: 0.6, max: 0.6, r: 0.18, grav: 1, col }); }
+function updateParts(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i]; p.life -= dt; if (p.life <= 0) { parts.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; if (p.grav) p.vz -= 12 * dt; else p.vz *= 0.97;
+    p.vx *= 0.96; p.vy *= 0.96; if (p.grow) p.r += p.grow * dt * 0.6; if (p.z < 0) { p.z = 0; p.vz = 0; }
+  }
+  if (parts.length > 600) parts.splice(0, parts.length - 600);
+}
+function drawSkids() {
+  if (!skids.length) return;
+  Cam.apply(ctx); ctx.lineCap = 'round'; ctx.lineWidth = 0.32;
+  for (const s of skids) {
+    const age = time - s.t, a = (s.dirt ? 0.32 : 0.5) * (1 - clamp(age / 30, 0, 1)); if (a <= 0.01) continue;
+    ctx.strokeStyle = s.dirt ? `rgba(70,50,30,${a})` : `rgba(20,20,22,${a})`;
+    ctx.beginPath(); ctx.moveTo(s.x1, s.y1); ctx.lineTo(s.x2, s.y2); ctx.stroke();
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+function drawParts() {
+  const up = CFG.tilt * Cam.zoom;
+  for (const p of parts) {
+    const [sx, sy] = Cam.toScreen(p.x, p.y), a = clamp(p.life / p.max, 0, 1);
+    ctx.globalAlpha = p.glow ? a : a * 0.55; ctx.fillStyle = p.col;
+    const r = Math.max(1, p.r * Cam.zoom);
+    ctx.beginPath(); ctx.arc(Math.round(sx), Math.round(sy - p.z * up), r, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* --- rendu de la voiture : tranches empilées (« sprite stacking ») --- */
+function buildCarSprite(spec) {
+  const R = 6, L = Math.round(spec.len * R), Wd = Math.round(spec.wid * R);   // 6 px par mètre dans le modèle
+  const layers = [], H = 9;
+  const body = spec.color, dark = shadeHex(body, 0.62), light = shadeHex(body, 1.25);
+  for (let h = 0; h < H; h++) {
+    const c = mkCanvas(L, Wd), g = c.getContext('2d');
+    const z = h / (H - 1);   // 0 = bas de caisse, 1 = toit
+    const inset = (x0, y0) => [x0, y0, L - 2 * x0, Wd - 2 * y0];
+    if (h <= 1) {          // roues + bas de caisse
+      g.fillStyle = '#1b1b1d';
+      for (const [wx, wy] of [[0.17, 0], [0.73, 0], [0.17, 1], [0.73, 1]]) g.fillRect(Math.round(wx * L), wy ? Wd - 3 : 0, Math.round(0.14 * L), 3);
+      g.fillStyle = dark; g.fillRect(...inset(1, 2));
+    } else if (h <= 4) {   // caisse
+      g.fillStyle = h === 4 ? light : body; g.fillRect(...inset(0, h === 2 ? 1 : 0));
+      g.fillStyle = h === 4 ? shadeHex(body, 1.1) : dark;
+      g.fillRect(0, 0, L, 1); g.fillRect(0, Wd - 1, L, 1);
+      if (h >= 3) { g.fillStyle = '#fff6c8'; g.fillRect(L - 1, 1, 1, 2); g.fillRect(L - 1, Wd - 3, 1, 2); g.fillStyle = '#c82c22'; g.fillRect(0, 1, 1, 2); g.fillRect(0, Wd - 3, 1, 2); }
+    } else if (h <= 6) {   // vitrage
+      const x0 = Math.round(L * 0.24), x1 = Math.round(L * 0.78);
+      g.fillStyle = '#2a3a4c'; g.fillRect(x0, 1, x1 - x0, Wd - 2);
+      g.fillStyle = '#5d7a92'; g.fillRect(x1 - 2, 2, 2, Wd - 4);
+      g.fillStyle = body; g.fillRect(Math.round(L * 0.5), 1, 1, Wd - 2);
+    } else {               // toit
+      const x0 = Math.round(L * 0.3), x1 = Math.round(L * 0.72);
+      g.fillStyle = h === H - 1 ? light : body; g.fillRect(x0, 1, x1 - x0, Wd - 2);
+      if (h === H - 1) { g.fillStyle = 'rgba(255,255,255,0.35)'; g.fillRect(x0 + 1, 2, x1 - x0 - 2, 1); }
+    }
+    layers.push({ c, h: z * 1.4 });
+  }
+  return { layers, L, Wd, R };
+}
+function drawCar(up) {
+  const C = Car; if (!C.sprite) C.sprite = buildCarSprite(C.spec);
+  const sp = C.sprite, [sx, sy] = Cam.toScreen(C.x, C.y), ang = C.a + Cam.rot, z = Cam.zoom, k2 = z / sp.R;
+  const sink = C.surf === SURF.water ? clamp(C.inWater / 1.6, 0, 1) * 1.2 : 0;
+  // ombre
+  ctx.save(); ctx.translate(sx + 0.35 * z, sy + 0.45 * z); ctx.rotate(ang); ctx.fillStyle = 'rgba(0,0,0,0.33)';
+  ctx.fillRect(-C.spec.len / 2 * z, -C.spec.wid / 2 * z, C.spec.len * z, C.spec.wid * z); ctx.restore();
+  const roll = clamp(C.vl * 0.012, -0.05, 0.05);
+  for (const l of sp.layers) {
+    if (l.h < sink) continue;
+    ctx.save(); ctx.translate(sx + roll * l.h * z * 4, sy - (l.h - sink) * up); ctx.rotate(ang); ctx.scale(k2, k2);
+    ctx.drawImage(l.c, -sp.L / 2, -sp.Wd / 2); ctx.restore();
+  }
+  // phares la nuit plus tard ; flamme du boost
+  if (C.boosting) { const [bx, by] = Cam.toScreen(...wheelPos(-1.12, 0)); ctx.fillStyle = 'rgba(255,190,60,0.9)'; ctx.beginPath(); ctx.arc(bx, by - 0.4 * up, Math.max(1, 0.35 * z), 0, 7); ctx.fill(); }
+}
+
+/* --- caméra de poursuite : anticipation, zone morte, zoom selon la vitesse --- */
+function updateDriveCam(dt) {
+  const C = Car, look = clamp(C.speed * 0.5, 0, 34) / Math.max(C.speed, 1);
+  const tx = C.x + C.vx * look, ty = C.y + C.vy * look;
+  const dx = tx - Cam.x, dy = ty - Cam.y, d = Math.hypot(dx, dy), dead = 2.5;
+  if (d > dead) { const f = 1 - Math.exp(-4.5 * dt), m = (d - dead) / d * f; Cam.x += dx * m; Cam.y += dy * m; }
+  const zt = clamp(3.4 - C.speed * 0.035, 1.55, 3.4) * camZoomBias;
+  Cam.zoom += (zt - Cam.zoom) * (1 - Exp(-1.6 * dt));
+  if (camFollowRot) { let ta = -Math.PI / 2 - C.a, da = Math.atan2(Math.sin(ta - Cam.rot), Math.cos(ta - Cam.rot)); Cam.rot += da * (1 - Math.exp(-3 * dt)); }
+  else { const da = Math.atan2(Math.sin(-Cam.rot), Math.cos(-Cam.rot)); Cam.rot += da * (1 - Math.exp(-4 * dt)); }
+  if (shake > 0) { Cam.x += (Math.random() - 0.5) * shake / Cam.zoom; Cam.y += (Math.random() - 0.5) * shake / Cam.zoom; shake = Math.max(0, shake - dt * 12); }
+}
+const Exp = Math.exp;
+
+function updateDrive(dt) {
+  const inp = driveInput();
+  physAcc += dt;
+  while (physAcc >= PHYS_DT) { carStep(PHYS_DT, inp); physAcc -= PHYS_DT; }
+  updateParts(dt);
+  updateDriveCam(dt);
+  if (flash > 0) flash -= dt;
+}
+// nom de la route sous la voiture (pour le HUD), mis à jour quelques fois par seconde
+let roadNameT = 0;
+function currentRoadName() {
+  const r = nearestRoad(Car.x, Car.y, 25);
+  if (!r || r.d - r.r.rt * 3 > 9) return '';
+  return World.M.meta.names[r.r.name] || '';
+}
+
+/* =====================================================================
+ * 13. HUD, TÉLÉPORTATION, BOUCLE
+ * ===================================================================== */
+let places = [];
+function teleport(i) {
+  const p = places[i]; if (!p) return;
+  if (mode === 'drive') { Car.x = p.x; Car.y = p.y; respawn(true); Cam.x = Car.x; Cam.y = Car.y; return; }
+  Cam.x = p.x; Cam.y = p.y; if (Cam.zoom < 1.2) Cam.zoom = 1.6;
+}
+function setMode(m) {
+  mode = m;
+  document.getElementById('help').innerHTML = m === 'drive'
+    ? 'Z / ↑ : accélérer · S / ↓ : freiner, reculer · Q D : tourner<br>Espace : frein à main (dérive) · Maj : boost · R : revenir sur la route<br>C : caméra qui suit la voiture · molette : zoom · 1–9 : lieux · V : vue libre'
+    : 'ZQSD / flèches : se déplacer · Maj : vite<br>Molette / + − : zoom · A / E : tourner · R : nord en haut<br>1–9 : lieux · L : noms · H : masquer · F : debug · V : conduire';
+  for (const id of ['speedo', 'road']) document.getElementById(id).classList.toggle('hidden', m !== 'drive');
+  if (m === 'free') document.getElementById('touch').classList.remove('on');
+}
+function buildHud() {
+  const M = World.M.meta;
+  document.getElementById('attr').textContent = M.attribution;
+  // un col/sommet présent dans les données (IGN/OSM) remplace la position approximative de la région
+  const snap = (n, p) => { const q = M.pois.find(o => (o.k === 'pass' || o.k === 'peak') && n.startsWith(o.n) && Math.hypot(o.x - p.x, o.y - p.y) < 1500); return q ? { n, x: q.x, y: q.y } : { n, x: p.x, y: p.y }; };
+  places = [{ n: 'Vieille ville', x: M.spawn.x, y: M.spawn.y }, ...Object.entries(M.checkpoints || {}).map(([n, p]) => snap(n, p))].slice(0, 9);
+  const tp = document.getElementById('tp');
+  tp.innerHTML = '';
+  places.forEach((p, i) => { const b = document.createElement('button'); b.textContent = `${i + 1} · ${p.n}`; b.onclick = () => teleport(i); tp.appendChild(b); });
+  // commandes tactiles : chaque bouton maintient une touche virtuelle
+  for (const b of document.querySelectorAll('#touch div')) {
+    const kc = b.dataset.k, on = e => { e.preventDefault(); touchKeys.add(kc); }, off = e => { e.preventDefault(); touchKeys.delete(kc); };
+    b.addEventListener('pointerdown', on); b.addEventListener('pointerup', off); b.addEventListener('pointerleave', off); b.addEventListener('pointercancel', off);
+  }
+}
+let fps = 60, last = performance.now(), saveT = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; time += dt;
+  fps = lerp(fps, 1 / Math.max(dt, 1e-3), 0.05);
+  if (mode === 'drive') updateDrive(dt); else updateInput(dt);
+  drawWater();
+  drawGround();
+  drawSkids();
+  if (Cam.zoom >= CFG.liveZoom) drawObjects();
+  if (flash > 0) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = `rgba(255,255,255,${clamp(flash, 0, 0.6)})`; ctx.fillRect(0, 0, Cam.W, Cam.H); }
+  drawLabels();
+  if (showHud) {
+    const px = mode === 'drive' ? Car.x : Cam.x, py = mode === 'drive' ? Car.y : Cam.y;
+    const alt = World.alt(px, py), lat = World.M.meta.bbox[2] - py / World.M.meta.ky, lon = World.M.meta.bbox[1] + px / World.M.meta.kx;
+    document.getElementById('info').innerHTML = `<b>ANNECY RACER</b> · ${mode === 'drive' ? 'conduite' : 'vue libre'}<br>${lat.toFixed(4)}°N ${lon.toFixed(4)}°E · ${alt.toFixed(0)} m` +
+      (mode === 'free' ? `<br>zoom ${Cam.zoom.toFixed(2)} px/m` : '') +
+      (debug ? `<br>${fps.toFixed(0)} i/s · blocs ${Ground.cache.size} · niveau ${levelFor(Cam.zoom)}${mode === 'drive' ? ` · vf ${Car.vf.toFixed(1)} vl ${Car.vl.toFixed(1)}${Car.drift ? ' DÉRIVE' : ''}` : ''}` : '');
+    if (mode === 'drive') {
+      document.getElementById('spd').textContent = Math.round(Car.speed * 3.6);
+      document.getElementById('surf').textContent = Car.surf.n + (Car.drift ? ' · dérive !' : '');
+      document.getElementById('boostbar').style.width = (Car.boost * 100).toFixed(0) + '%';
+      if ((roadNameT -= dt) < 0) { roadNameT = 0.4; document.getElementById('road').textContent = currentRoadName(); }
+    }
+  }
+  for (const id of ['info', 'help', 'tp']) document.getElementById(id).classList.toggle('hidden', !showHud);
+  for (const id of ['speedo', 'road']) document.getElementById(id).classList.toggle('hidden', !showHud || mode !== 'drive');
+  if ((saveT += dt) > 2) { saveT = 0; Store.set('cam', { x: Cam.x, y: Cam.y, zoom: Cam.zoom, rot: Cam.rot }); Store.set('car', { x: Car.x, y: Car.y, a: Car.a, mode }); }
+  requestAnimationFrame(frame);
+}
+
+/* =====================================================================
+ * 14. DÉMARRAGE
+ * ===================================================================== */
+(async function main() {
+  const bar = document.getElementById('loadbar'), msg = document.getElementById('loadmsg');
+  const progress = (p, m) => { bar.style.width = (p * 100) + '%'; if (m) msg.textContent = m; };
+  try {
+    if (document.getElementById('mapblob').textContent.includes('MAPBLOB')) throw new Error('Pas de données de carte : lance tools/inject.js');
+    const M = await decodeMap(progress);
+    progress(0.88, 'Préparation du monde…');
+    await new Promise(r => setTimeout(r, 0));
+    World.init(M); initTrees(); initSurfaces();
+    resize(); addEventListener('resize', resize);
+    buildHud();
+    const saved = Store.get('cam', null);
+    Object.assign(Cam, saved && saved.x ? saved : { x: M.meta.spawn.x, y: M.meta.spawn.y, zoom: 1.5, rot: 0 });
+    clampCam();
+    // la voiture : dernière position connue, sinon la vieille ville, toujours posée sur une route
+    const sc = Store.get('car', null);
+    placeCar(sc && sc.x ? sc.x : M.meta.spawn.x, sc && sc.x ? sc.y : M.meta.spawn.y, sc ? sc.a || 0 : 0);
+    if (!sc || surfaceAt(Car.x, Car.y) === SURF.water || !sc.x) respawn(true);
+    flash = 0;
+    setMode(sc && sc.mode === 'free' ? 'free' : 'drive');
+    if (mode === 'drive') { Cam.x = Car.x; Cam.y = Car.y; Cam.zoom = 3; Cam.rot = 0; }
+    // vue d'ensemble pré-générée (sert de repli pendant le chargement des détails)
+    progress(0.94, 'Vue d\u2019ensemble…');
+    await new Promise(r => setTimeout(r, 0));
+    for (let L = CFG.maxLevel; L >= CFG.maxLevel - 1; L--) { const s = CFG.chunkPx / Ground.pxPerM(L); for (let j = 0; j * s < World.H; j++) for (let i = 0; i * s < World.W; i++) Ground.ensure(L, i, j); }
+    document.getElementById('loading').classList.add('hidden');
+    requestAnimationFrame(t => { last = t; frame(t); });
+  } catch (e) {
+    console.error(e); msg.textContent = 'Erreur : ' + e.message;
+  }
+})();
+</script>
+</body>
+</html>

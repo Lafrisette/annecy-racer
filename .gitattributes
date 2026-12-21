@@ -1,0 +1,4 @@
+*.cmd text eol=crlf
+LISEZMOI.txt text eol=crlf
+*.html text eol=lf
+*.js text eol=lf

@@ -1,0 +1,53 @@
+{
+  "id": "annecy",
+  "name": "Annecy & le lac",
+  "bbox": [
+    45.75,
+    6.05,
+    45.95,
+    6.3
+  ],
+  "elevZoom": 13,
+  "elevCell": 20,
+  "osmTiles": 2,
+  "spawn": {
+    "lat": 45.9003,
+    "lon": 6.1335,
+    "note": "Vieille ville / quai, au bord du lac"
+  },
+  "checkpoints": {
+    "Col de la Forclaz": [
+      45.8167,
+      6.2464
+    ],
+    "Semnoz (Crêt de Châtillon)": [
+      45.7895,
+      6.1072
+    ],
+    "Col de Leschaux": [
+      45.775,
+      6.124
+    ],
+    "Col de Bluffy": [
+      45.871,
+      6.215
+    ],
+    "Sevrier": [
+      45.864,
+      6.14
+    ],
+    "Duingt": [
+      45.829,
+      6.201
+    ],
+    "Talloires": [
+      45.841,
+      6.214
+    ],
+    "Menthon-Saint-Bernard": [
+      45.86,
+      6.196
+    ]
+  },
+  "source": "ign"
+}

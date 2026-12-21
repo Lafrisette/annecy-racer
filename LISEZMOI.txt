@@ -1,0 +1,20 @@
+ANNECY RACER — construire la carte sur ton PC
+=============================================
+
+1. Installe Node.js 18 ou plus récent (https://nodejs.org), si ce n'est pas déjà fait.
+2. Double-clique sur build.cmd.
+   - Il télécharge les données IGN BD TOPO (routes, bâtiments, forêts, lac)
+     depuis data.geopf.fr, environ 40 secondes. Le relief est déjà dans data\cache.
+   - Si ça s'arrête quand même, relance build.cmd : rien n'est retéléchargé.
+3. À la fin, dist\annecy-racer.html s'ouvre dans le navigateur.
+
+Commandes :
+  node tools\build-map.js regions\annecy.json ign    télécharge IGN BD TOPO
+  node tools\build-map.js regions\annecy.json osm    (variante OpenStreetMap / Overpass)
+  node tools\build-map.js regions\annecy.json pack   empaquette la carte
+  node tools\inject.js                               produit dist\annecy-racer.html
+
+Conduite : Z accélérer, S freiner/reculer, Q D tourner, Espace frein à main, Maj boost,
+  R revenir sur la route, C caméra qui suit la voiture, V vue libre.
+Vue libre (V) : ZQSD / flèches, molette ou + −, A/E pour tourner,
+R nord en haut, 1–9 lieux, L noms, H masquer le HUD, F debug.
