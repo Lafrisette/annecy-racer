@@ -20,6 +20,7 @@ Jeu de course arcade en monde ouvert sur la vraie carte d'Annecy, du lac et des 
 | R | revenir sur la route |
 | C | caméra qui suit la voiture |
 | 1–9 | aller à un lieu |
+| T | réglages de conduite en direct (sauvegardés) |
 | V | vue libre (ZQSD, molette, A/E pour tourner) |
 
 Manette : gâchettes = gaz/frein, stick gauche = direction, X/RB = frein à main, B/LB = boost.

@@ -28,6 +28,12 @@
   #touch{position:fixed;inset:0;pointer-events:none;display:none}
   #touch.on{display:block}
   #touch div{position:absolute;bottom:18px;width:64px;height:64px;border-radius:50%;background:rgba(20,30,38,.45);border:2px solid rgba(255,211,107,.45);pointer-events:auto;display:flex;align-items:center;justify-content:center;font-size:22px;color:#ffd36b}
+  #tune{position:fixed;top:50%;left:12px;transform:translateY(-50%);background:rgba(16,24,30,.9);border:1px solid rgba(255,211,107,.45);padding:10px 12px;font-size:12px;z-index:5;width:270px}
+  #tune h3{margin:0 0 6px;font-size:13px;color:#ffd36b;letter-spacing:1px}
+  #tune label{display:grid;grid-template-columns:118px 1fr 38px;align-items:center;gap:6px;margin:3px 0}
+  #tune input{width:100%;accent-color:#ffd36b}
+  #tune button{background:#33444f;color:#f4ecd8;border:1px solid rgba(255,211,107,.4);font:12px ui-monospace,Menlo,Consolas,monospace;padding:3px 8px;margin:6px 6px 0 0;cursor:pointer}
+  #tune .hint{opacity:.7;margin-top:4px}
   .hidden{display:none!important}
 </style>
 </head>
@@ -40,6 +46,7 @@
 <div id="attr"></div>
 <div id="speedo" class="hud"><div class="v" id="spd">0</div><div class="u">km/h · <span id="surf"></span></div><div class="bar"><i id="boostbar"></i></div></div>
 <div id="road" class="hud"></div>
+<div id="tune" class="hidden"></div>
 <div id="touch"><div data-k="KeyA" style="left:16px">◀</div><div data-k="KeyD" style="left:92px">▶</div><div data-k="Space" style="right:168px;width:56px;height:56px;font-size:13px">FREIN<br>À MAIN</div><div data-k="KeyS" style="right:92px">▼</div><div data-k="KeyW" style="right:16px;bottom:90px">▲</div><div data-k="ShiftLeft" style="right:16px">⚡</div></div>
 <div id="loading"><div id="loadmsg">Chargement de la carte…</div><div class="bar"><i id="loadbar"></i></div></div>
 
@@ -833,6 +840,7 @@ addEventListener('keydown', e => {
   if (e.code === 'KeyR') { if (mode === 'drive') respawn(); else Cam.rot = 0; }
   if (e.code === 'KeyV') setMode(mode === 'drive' ? 'free' : 'drive');
   if (e.code === 'KeyC') camFollowRot = !camFollowRot;
+  if (e.code === 'KeyT') document.getElementById('tune').classList.toggle('hidden');
   if (/^Digit[1-9]$/.test(e.code)) teleport(+e.code.slice(5) - 1);
   if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
 });
@@ -924,6 +932,37 @@ function surfaceAt(x, y) {
   return SURF_BY_CLASS[c] || SURF.grass;
 }
 
+/* --- réglages de conduite modifiables en jeu (touche T), sauvegardés --- */
+const TUNE_DEF = [
+  // clé, libellé, min, max, pas, défaut
+  ['vmax', 'Vitesse max', 0.6, 1.6, 0.05, 1],
+  ['accel', 'Accélération', 0.5, 2, 0.05, 1],
+  ['grip', 'Adhérence', 0.5, 1.6, 0.05, 1],
+  ['drift', 'Glisse en dérive', 0.3, 1.5, 0.05, 1],
+  ['hbrake', 'Frein à main', 0, 2.5, 0.1, 1],
+  ['steer', 'Direction', 0.5, 1.8, 0.05, 1],
+  ['realign', 'Réalignement', 0, 2.5, 0.1, 1],
+  ['boost', 'Puissance boost', 0, 2.5, 0.1, 1],
+  ['brake', 'Freinage', 0.5, 2, 0.05, 1],
+  ['zoom', 'Zoom caméra', 0.5, 1.6, 0.05, 1],
+];
+const TUNE = Object.fromEntries(TUNE_DEF.map(d => [d[0], d[5]]));
+Object.assign(TUNE, Store.get('tune', {}));
+function buildTunePanel() {
+  const el = document.getElementById('tune');
+  el.innerHTML = '<h3>RÉGLAGES DE CONDUITE</h3>' + TUNE_DEF.map(([k, n, a, b, st]) =>
+    `<label>${n}<input type="range" min="${a}" max="${b}" step="${st}" data-k="${k}" value="${TUNE[k]}"><span id="tv_${k}">${(+TUNE[k]).toFixed(2)}</span></label>`).join('') +
+    '<button id="tReset">Réinitialiser</button><button id="tCopy">Copier les valeurs</button><div class="hint">T : fermer · les réglages sont gardés</div>';
+  for (const inp of el.querySelectorAll('input')) {
+    inp.addEventListener('input', () => { TUNE[inp.dataset.k] = +inp.value; document.getElementById('tv_' + inp.dataset.k).textContent = (+inp.value).toFixed(2); Store.set('tune', TUNE); });
+    inp.addEventListener('keydown', e => e.preventDefault());   // les flèches restent pour conduire
+  }
+  document.getElementById('tReset').onclick = () => { for (const d of TUNE_DEF) TUNE[d[0]] = d[5]; Store.set('tune', TUNE); buildTunePanel(); };
+  document.getElementById('tCopy').onclick = () => {
+    const txt = 'Réglages Annecy Racer : ' + TUNE_DEF.map(d => `${d[1]} ${(+TUNE[d[0]]).toFixed(2)}`).join(', ');
+    (navigator.clipboard ? navigator.clipboard.writeText(txt) : Promise.reject()).then(() => { document.getElementById('tCopy').textContent = 'Copié !'; }, () => prompt('Copie ce texte :', txt));
+  };
+}
 const CAR_SPEC = {   // voiture de départ : petite berlinette nerveuse
   name: 'Berlinette', color: '#e8a33a', len: 4.3, wid: 1.85, wheelbase: 2.5,
   accel: 8.5, vmax: 50, brake: 12, reverse: 11, steer: 0.62,
@@ -962,10 +1001,10 @@ function carStep(dt, inp) {
   C.steer += clamp(target - C.steer, -(target ? 4.5 : 7) * dt, (target ? 4.5 : 7) * dt);
   // moteur, frein, marche arrière
   const boosting = C.boosting = inp.bo && C.boost > 0.02 && vf > -1;
-  const vmax = P.vmax * S.vmax * (boosting ? 1.25 : 1);
+  const vmax = P.vmax * TUNE.vmax * S.vmax * (boosting ? 1 + 0.25 * Math.min(TUNE.boost, 1.6) : 1);
   let af = 0;
-  if (inp.thr) af += P.accel * inp.thr * Math.max(0, 1 - Math.pow(Math.max(vf, 0) / vmax, 2)) * (0.5 + 0.5 * S.grip) + (boosting ? 4 : 0);
-  if (inp.brk) { if (vf > 0.8) af -= P.brake * inp.brk * (0.45 + 0.55 * S.grip); else if (vf > -P.reverse) af -= 5 * inp.brk; }
+  if (inp.thr) af += P.accel * TUNE.accel * inp.thr * Math.max(0, 1 - Math.pow(Math.max(vf, 0) / vmax, 2)) * (0.5 + 0.5 * S.grip) + (boosting ? 4 * TUNE.boost : 0);
+  if (inp.brk) { if (vf > 0.8) af -= P.brake * TUNE.brake * inp.brk * (0.45 + 0.55 * S.grip); else if (vf > -P.reverse) af -= 5 * inp.brk; }
   if (inp.hb) af -= Math.sign(vf) * 3.5;
   if (boosting) C.boost = Math.max(0, C.boost - 0.33 * dt); else C.boost = Math.min(1, C.boost + (C.drift ? 0.3 : 0.1) * dt);
   // pente : la gravité tire le long de la voiture
@@ -977,19 +1016,19 @@ function carStep(dt, inp) {
   vf += af * dt;
   if (!inp.thr && !inp.brk && Math.abs(vf) < 0.25) vf = 0;
   // adhérence latérale : deux états avec hystérésis (accroche / glisse)
-  const latMax = S.grip * g * 1.15 * (inp.hb ? 0.35 : 1);
+  const latMax = S.grip * TUNE.grip * g * 1.15 * (inp.hb ? 0.35 : 1);
   if (!C.drift && (Math.abs(vl) > 3.2 || (inp.hb && Math.abs(vf) > 8))) C.drift = true;
   if (C.drift && Math.abs(vl) < 2 && !inp.hb) C.drift = false;
-  const gripNow = latMax * (C.drift ? 0.68 : 1);
+  const gripNow = latMax * (C.drift ? clamp(0.68 / TUNE.drift, 0.2, 1) : 1);
   vl -= clamp(vl, -gripNow * dt, gripNow * dt);
   // lacet : modèle bicyclette, braquage réduit avec la vitesse ; en dérive, la voiture pivote plus librement
-  const maxSteer = P.steer / (1 + Math.abs(vf) / 20);
+  const maxSteer = P.steer * TUNE.steer / (1 + Math.abs(vf) / 20);
   let wTarget = vf * Math.tan(C.steer * maxSteer) / P.wheelbase;
   if (C.drift) wTarget *= 1.2;
-  if (inp.hb && Math.abs(vf) > 5) wTarget += C.steer * 1.0 * Math.sign(vf);
+  if (inp.hb && Math.abs(vf) > 5) wTarget += C.steer * 1.0 * TUNE.hbrake * Math.sign(vf);
   const wRate = C.drift ? 3.2 : 9 * S.grip + 2;
   // arcade : hors frein à main, la voiture se réaligne d'elle-même sur sa trajectoire (sortie de dérive propre)
-  if (C.drift && !inp.hb && vf > 3) wTarget += Math.atan2(vl, vf) * 2.4 * (1 - Math.abs(C.steer) * 0.6);
+  if (C.drift && !inp.hb && vf > 3) wTarget += Math.atan2(vl, vf) * 2.4 * TUNE.realign * (1 - Math.abs(C.steer) * 0.6);
   C.w += (wTarget - C.w) * Math.min(1, wRate * dt);
   C.a += C.w * dt;
   // retour au repère monde
@@ -1185,7 +1224,7 @@ function updateDriveCam(dt) {
   const tx = C.x + C.vx * look, ty = C.y + C.vy * look;
   const dx = tx - Cam.x, dy = ty - Cam.y, d = Math.hypot(dx, dy), dead = 2.5;
   if (d > dead) { const f = 1 - Math.exp(-4.5 * dt), m = (d - dead) / d * f; Cam.x += dx * m; Cam.y += dy * m; }
-  const zt = clamp(3.4 - C.speed * 0.035, 1.55, 3.4) * camZoomBias;
+  const zt = clamp(3.4 - C.speed * 0.035, 1.55, 3.4) * camZoomBias * TUNE.zoom;
   Cam.zoom += (zt - Cam.zoom) * (1 - Exp(-1.6 * dt));
   if (camFollowRot) { let ta = -Math.PI / 2 - C.a, da = Math.atan2(Math.sin(ta - Cam.rot), Math.cos(ta - Cam.rot)); Cam.rot += da * (1 - Math.exp(-3 * dt)); }
   else { const da = Math.atan2(Math.sin(-Cam.rot), Math.cos(-Cam.rot)); Cam.rot += da * (1 - Math.exp(-4 * dt)); }
@@ -1221,7 +1260,7 @@ function teleport(i) {
 function setMode(m) {
   mode = m;
   document.getElementById('help').innerHTML = m === 'drive'
-    ? 'Z / ↑ : accélérer · S / ↓ : freiner, reculer · Q D : tourner<br>Espace : frein à main (dérive) · Maj : boost · R : revenir sur la route<br>C : caméra qui suit la voiture · molette : zoom · 1–9 : lieux · V : vue libre'
+    ? 'Z / ↑ : accélérer · S / ↓ : freiner, reculer · Q D : tourner<br>Espace : frein à main (dérive) · Maj : boost · R : revenir sur la route<br>C : caméra qui suit la voiture · molette : zoom · 1–9 : lieux · V : vue libre · T : réglages'
     : 'ZQSD / flèches : se déplacer · Maj : vite<br>Molette / + − : zoom · A / E : tourner · R : nord en haut<br>1–9 : lieux · L : noms · H : masquer · F : debug · V : conduire';
   for (const id of ['speedo', 'road']) document.getElementById(id).classList.toggle('hidden', m !== 'drive');
   if (m === 'free') document.getElementById('touch').classList.remove('on');
@@ -1284,7 +1323,7 @@ function frame(now) {
     await new Promise(r => setTimeout(r, 0));
     World.init(M); initTrees(); initSurfaces();
     resize(); addEventListener('resize', resize);
-    buildHud();
+    buildHud(); buildTunePanel();
     const saved = Store.get('cam', null);
     Object.assign(Cam, saved && saved.x ? saved : { x: M.meta.spawn.x, y: M.meta.spawn.y, zoom: 1.5, rot: 0 });
     clampCam();
