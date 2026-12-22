@@ -22,6 +22,7 @@
   #speedo{right:16px;bottom:30px;text-align:right}
   #speedo .v{font-size:38px;font-weight:bold;color:#ffd36b;line-height:1}
   #speedo .u{font-size:12px;opacity:.85}
+  #grade{font-size:13px;font-weight:bold;min-height:16px;color:#e8e4d8} #grade.up{color:#ff9d5c} #grade.dn{color:#7fd0ff}
   #speedo .bar{width:150px;height:7px;background:rgba(0,0,0,.5);border:1px solid rgba(255,211,107,.5);margin:6px 0 0 auto}
   #speedo .bar i{display:block;height:100%;background:linear-gradient(90deg,#ff9a3c,#ffd36b)}
   #town{position:fixed;top:40px;left:50%;transform:translateX(-50%) scale(.85);background:#f4f4ef;color:#141414;border:4px solid #c8202a;border-radius:7px;padding:5px 20px;font:bold 22px ui-monospace,Menlo,Consolas,monospace;letter-spacing:2px;text-transform:uppercase;opacity:0;transition:opacity .35s,transform .35s;pointer-events:none;z-index:4;white-space:nowrap}
@@ -47,7 +48,7 @@
 <div id="help" class="hud"></div>
 <div id="tp" class="hud"></div>
 <div id="attr"></div>
-<div id="speedo" class="hud"><div class="v" id="spd">0</div><div class="u">km/h · <span id="surf"></span></div><div class="bar"><i id="boostbar"></i></div></div>
+<div id="speedo" class="hud"><div class="v" id="spd">0</div><div class="u">km/h · <span id="surf"></span></div><div id="grade"></div><div class="bar"><i id="boostbar"></i></div></div>
 <div id="road" class="hud"></div>
 <div id="town"></div>
 <div id="tune" class="hidden"></div>
@@ -73,7 +74,9 @@ const CFG = {
   chunkBudgetMs: 9,        // temps max de génération de blocs par image
   cacheMax: 260,           // blocs gardés en mémoire
   sun: [-0.62, -0.62, 0.48],   // lumière venant du nord-ouest
-  reliefBoost: 1.35,
+  reliefBoost: 2.1,      // exagération du relief pour l'ombrage
+  contour: 20,
+  lightPass: 0.9,        // force de la passe d'éclairage sur toute l'image (0 : coupée)           // équidistance des courbes de niveau (m), maîtresses tous les 5
   zoomMin: 0.03, zoomMax: 4,
 };
 
@@ -235,7 +238,14 @@ const World = {
       sh[k] = ((-dx * lx - dy * ly + lz) / nl / ln) / flat;
       sl[k] = Math.acos(1 / Math.hypot(dx / B, dy / B, 1));
     }
-    E.shade = sh; E.slope = sl;
+    // occlusion : un creux (fond de vallon, talweg) reçoit moins de lumière qu'une crête
+    const ao = new Float32Array(gw * gh), R2 = 2;
+    for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
+      let s = 0, n = 0;
+      for (let dj = -R2; dj <= R2; dj++) for (let di = -R2; di <= R2; di++) { const ii = clamp(i + di, 0, gw - 1), jj = clamp(j + dj, 0, gh - 1); s += h[jj * gw + ii]; n++; }
+      ao[j * gw + i] = clamp((s / n - h[j * gw + i]) / (cell * 0.6), -1, 1);   // >0 creux, <0 bosse
+    }
+    E.shade = sh; E.slope = sl; E.ao = ao;
   },
 
   /* Raster d'occupation du sol (2 m/px, tuiles de 1024 m) — sert à placer
@@ -434,18 +444,32 @@ const Ground = {
         const sh = E.shade[kk] * w00 + E.shade[kk + 1] * w10 + E.shade[kk + gw] * w01 + E.shade[kk + gw + 1] * w11;
         const al = E.h[kk] * w00 + E.h[kk + 1] * w10 + E.h[kk + gw] * w01 + E.h[kk + gw + 1] * w11;
         const sl = E.slope[kk] * w00 + E.slope[kk + 1] * w10 + E.slope[kk + gw] * w01 + E.slope[kk + gw + 1] * w11;
+        const oc = E.ao[kk] * w00 + E.ao[kk + 1] * w10 + E.ao[kk + gw] * w01 + E.ao[kk + gw + 1] * w11;
         let r = d[o], gg = d[o + 1], b = d[o + 2];
         const ta = smooth(1300, 1900, al) * 0.3, tb = smooth(1800, 2250, al) * 0.45, tr = smooth(0.7, 1.0, sl) * 0.6;
         if (ta > 0) { r = lerp(r, 178, ta); gg = lerp(gg, 176, ta); b = lerp(b, 108, ta); }
         if (tb > 0) { r = lerp(r, 152, tb); gg = lerp(gg, 150, tb); b = lerp(b, 138, tb); }
         if (tr > 0) { r = lerp(r, 146, tr); gg = lerp(gg, 139, tr); b = lerp(b, 126, tr); }
-        // lumière chaude, ombres bleutées
-        const f = clamp(0.64 + 0.38 * sh, 0.42, 1.2);
+        // lumière chaude, ombres bleutées ; éclairage en paliers doux (rendu « cel »), creux assombris
+        let f = clamp(0.56 + 0.5 * sh, 0.32, 1.28);
+        const fq = Math.round(f * 8) / 8; f = lerp(f, fq, 0.6);
+        f *= 1 - clamp(oc, 0, 1) * 0.22 + clamp(-oc, 0, 1) * 0.05;
         const dn = (hash2(wx * S | 0, wy * S | 0) - 0.5) * 6;
         const wc = clamp(f - 1, -0.6, 0.4);              // >0 versant au soleil, <0 à l'ombre (continu)
         d[o] = clamp(r * f * (1 + 0.12 * wc) + dn, 0, 255);
         d[o + 1] = clamp(gg * f + dn, 0, 255);
         d[o + 2] = clamp(b * f * (1 - 0.16 * wc) + dn, 0, 255);
+        // courbes de niveau (façon carte IGN) : bistre, maîtresses plus marquées ; espacement adapté au zoom
+        if (S >= 0.12) {
+          const eq = S >= 0.45 ? CFG.contour : CFG.contour * 5, pxm = 1 / S, dzp = Math.tan(Math.min(sl, 1.4)) * pxm;
+          if (dzp > 0.02) {
+            const ph = al / eq, fr = ph - Math.floor(ph), w = Math.min(0.5, dzp / eq * 0.6);
+            if (fr < w || fr > 1 - w) {
+              const mj = Math.round(ph) % 5 === 0 || eq > CFG.contour, a = mj ? 0.55 : 0.34;
+              d[o] = lerp(d[o], 112, a); d[o + 1] = lerp(d[o + 1], 74, a); d[o + 2] = lerp(d[o + 2], 44, a);
+            }
+          }
+        }
         // calque d'ombrage pour ce qui est dessiné ensuite (routes)
         if (f < 1) { od[o + 3] = (1 - f) * 150; } else { od[o] = od[o + 1] = 255; od[o + 2] = 230; od[o + 3] = (f - 1) * 90; }
       }
@@ -2246,6 +2270,7 @@ function renderWorld() {
   drawParts();
   // la voiture reste visible en transparence derrière ce qui la cache
   ctx.globalAlpha = 0.3; drawCarItem({ sx: csx, sy: csy }, 0); ctx.globalAlpha = 1;
+  if (CFG.lightPass && !(Car.layer < 0 && mode === 'drive')) drawLightPass(W, H);
   // niveau −1 : la surface s'efface dans le noir, il ne reste que le tunnel éclairé
   const ugT = Car.layer < 0 && mode === 'drive' ? 1 : 0;
   Car.ug = (Car.ug || 0) + (ugT - (Car.ug || 0)) * Math.min(1, (frameDt || 0.016) * 5);
@@ -2285,6 +2310,37 @@ function renderWorld() {
     ctx.globalAlpha = 1;
   }
 }
+// Passe d'éclairage « façon shader » sur toute l'image (sol, arbres, bâtiments, voitures) :
+// carte de lumière basse résolution tirée du relief (soleil + occlusion des creux), lissée,
+// posée en lumière douce ; ombres bleutées, lumière chaude ; vignettage léger.
+const _lm = mkCanvas(8, 8), _lmx = _lm.getContext('2d');
+let _vig = null;
+function drawLightPass(W, H) {
+  const E = World.M.elev, cs = 8, nx = Math.ceil(W / cs) + 2, ny = Math.ceil(H / cs) + 2;
+  if (_lm.width !== nx || _lm.height !== ny) { _lm.width = nx; _lm.height = ny; }
+  const im = _lmx.createImageData(nx, ny), d = im.data;
+  const det = cam.a * cam.d - cam.b * cam.c, ia = cam.d / det, ib = -cam.b / det, ic = -cam.c / det, id = cam.a / det;
+  const sample = (A, fx, fy) => { const i = fx | 0, j = fy | 0, ax = fx - i, ay = fy - j, k = j * E.gw + i; return (A[k] * (1 - ax) + A[k + 1] * ax) * (1 - ay) + (A[k + E.gw] * (1 - ax) + A[k + E.gw + 1] * ax) * ay; };
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const X = (i - 0.5) * cs - cam.e, Y = (j - 0.5) * cs - cam.f, wx = ia * X + ic * Y, wy = ib * X + id * Y;
+    const fx = clamp(wx / E.cell, 0, E.gw - 1.001), fy = clamp(wy / E.cell, 0, E.gh - 1.001);
+    const sh = sample(E.shade, fx, fy), oc = sample(E.ao, fx, fy);
+    let L = clamp((sh - 1) * 0.8 - clamp(oc, 0, 1) * 0.3, -0.6, 0.45);   // <0 ombre, >0 soleil
+    const o = (j * nx + i) * 4, v = 128 + L * 120;
+    d[o] = clamp(v + L * 14, 0, 255); d[o + 1] = clamp(v + L * 4, 0, 255); d[o + 2] = clamp(v - L * 18, 0, 255); d[o + 3] = 255;
+  }
+  _lmx.putImageData(im, 0, 0);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.save(); ctx.globalCompositeOperation = 'soft-light'; ctx.globalAlpha = CFG.lightPass; ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(_lm, 0, 0, nx, ny, -cs, -cs, nx * cs, ny * cs);
+  ctx.restore(); ctx.imageSmoothingEnabled = false;
+  // vignettage
+  if (!_vig || _vig.w !== W || _vig.h !== H) {
+    const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.hypot(W, H) * 0.6);
+    g.addColorStop(0, 'rgba(10,12,30,0)'); g.addColorStop(1, 'rgba(10,12,30,0.28)'); _vig = { g, w: W, h: H };
+  }
+  ctx.fillStyle = _vig.g; ctx.fillRect(0, 0, W, H);
+}
 function carDrawOpts(outline) {
   const C = Car;
   return { roll: clamp(-C.w * C.speed * 0.0035, -0.12, 0.12), pitch: clamp(C.pitch || 0, -0.1, 0.1), sink: C.surf === SURF.water ? Math.round(clamp(C.inWater / 1.6, 0, 1) * 7) : 0, outline };
@@ -2293,8 +2349,11 @@ function drawCarItem(it, outline) { drawStackLive(ctx, carModel, it.sx, it.sy, C
 function drawCarShadow(g) {
   const C = Car, m = carModel, ca = Math.cos(C.a), sa = Math.sin(C.a);
   const a = (cam.a * ca + cam.c * sa) / PPM, b = (cam.b * ca + cam.d * sa) / PPM, c = (-cam.a * sa + cam.c * ca) / PPM, d = (-cam.b * sa + cam.d * ca) / PPM;
+  // sur un versant à l'ombre l'ombre s'allonge, face au soleil elle se ramasse
+  const E = World.M.elev, ei = clamp(Math.round(C.x / E.cell), 0, E.gw - 1), ej = clamp(Math.round(C.y / E.cell), 0, E.gh - 1);
+  const sf = C.layer < 0 ? 1 : clamp(1 / Math.max(0.35, E.shade[ej * E.gw + ei]), 0.6, 2.2);
   for (let k = 0; k < m.n; k += 2) {
-    const x = C.x + k * SHX / PPM, y = C.y + k * SHY / PPM;
+    const x = C.x + k * SHX * sf / PPM, y = C.y + k * SHY * sf / PPM;
     g.setTransform(a, b, c, d, Math.round(scrX(x, y)), Math.round(scrY(x, y)));
     g.drawImage(m.sil, k * m.sw, 0, m.sw, m.sh, -m.sw / 2, -m.sh / 2, m.sw, m.sh);
   }
@@ -2861,7 +2920,10 @@ function updateDrive(dt) {
   while (physAcc >= PHYS_DT) { carStep(PHYS_DT, inp); physAcc -= PHYS_DT; }
   updateParts(dt);
   // tangage visuel : le nez plonge au freinage, se lève à l'accélération
-  const pt = (inp.brk && Car.vf > 2 ? 0.07 : 0) - (inp.thr && Car.speed < 25 ? 0.04 : 0);
+  const ca = Math.cos(Car.a), sa = Math.sin(Car.a), gr = Car.layer < 0 ? 0 : (World.alt(Car.x + ca * 4, Car.y + sa * 4) - World.alt(Car.x - ca * 4, Car.y - sa * 4)) / 8;
+  Car.grade = (Car.grade || 0) + (gr - (Car.grade || 0)) * Math.min(1, dt * 3);
+  // le nez se lève en montée, plonge en descente (en plus du freinage / de l'accélération)
+  const pt = (inp.brk && Car.vf > 2 ? 0.07 : 0) - (inp.thr && Car.speed < 25 ? 0.04 : 0) - clamp(Car.grade * 0.9, -0.12, 0.12);
   Car.pitch = (Car.pitch || 0) + (pt - (Car.pitch || 0)) * Math.min(1, dt * 8);
   updateDriveCam(dt);
   if (flash > 0) flash -= dt;
@@ -2936,6 +2998,8 @@ function frame(now) {
     if (mode === 'drive') {
       document.getElementById('spd').textContent = Math.round(Car.speed * 3.6);
       document.getElementById('surf').textContent = Car.surf.n + (Car.drift ? ' · dérive !' : '');
+      const gp = Math.round(Car.grade * 100), ge = document.getElementById('grade');
+      ge.textContent = Math.abs(gp) < 2 ? '' : (gp > 0 ? '▲ ' : '▼ ') + Math.abs(gp) + ' %'; ge.className = gp >= 6 ? 'up' : gp <= -6 ? 'dn' : '';
       document.getElementById('boostbar').style.width = (Car.boost * 100).toFixed(0) + '%';
       if ((roadNameT -= dt) < 0) { roadNameT = 0.4; document.getElementById('road').textContent = currentRoadName(); }
     }
