@@ -863,7 +863,7 @@ function drawStackLive(g, m, sx, sy, ang, o = {}) {
  *   le long des routes de campagne.
  * ===================================================================== */
 const FURN = {};                                   // modèles cuits, par nom
-const FURN_SOLID = { lamp: 1, lan: 1, tl: 1 };     // les autres se renversent
+const FURN_SOLID = { lamp: 1, lan: 1, tl: 1, gr: 1 };     // les autres se renversent
 const FC = { R: 0xc8202a, W: 0xf0f0ea, K: 0x22242a, B: 0x1f4f9e, G: 0x8d9196 };
 // panneau dans le plan (y, z), face avant tournée vers +x ; rows[0] = rangée du haut,
 // lue telle que la voit quelqu'un placé devant le panneau
@@ -931,6 +931,12 @@ function vChevron(right, back) {   // balise J4 multichevrons, sur deux pieds
   vPlate(v, 6, 7, 4, chevRows(right), back);
   return v;
 }
+function vRail() {   // glissière : 2,6 m de lisse le long de x, poteaux côté extérieur (+y)
+  const v = new Vox(22, 4, 5), L = 0xb9bfc5, D = 0x8a9096, P = 0x5d636a;
+  v.box(0, 0, 2, 22, 2, 3, D); v.box(0, 0, 3, 22, 2, 5, L);
+  for (const x of [1, 11]) v.box(x, 2, 0, x + 2, 4, 4, P);
+  return v;
+}
 function vJ6() {   // balise de bord de route
   const v = new Vox(4, 4, 6);
   v.box(1, 1, 0, 3, 3, 6, 0xeeeeea); v.box(1, 1, 3, 3, 3, 4, 0x1c1c20);
@@ -960,7 +966,7 @@ function buildFurnModels() {
   };
   for (const k in SIGNS) { FURN[k] = mk(vSign(SIGNS[k])); FURN[k + '_b'] = mk(vSign(SIGNS[k], true)); }
   for (const [k, r] of [['j4r', true], ['j4l', false]]) { FURN[k] = mk(vChevron(r)); FURN[k + '_b'] = mk(vChevron(r, true)); }
-  FURN.j6 = mk(vJ6());
+  FURN.j6 = mk(vJ6()); FURN.gr = mk(vRail());
 }
 // état d'un feu : deux groupes d'axes qui alternent, avec un court rouge intégral
 function tlState(p) {
@@ -1057,6 +1063,36 @@ const Furn = {
         const sd = both ? (k & 1 ? 1 : -1) : side0, nx = -ty * sd, ny = tx * sd;
         add(old ? 'lan' : 'lamp', x, y, nx, ny, hw + 1.1, Math.atan2(-ny, -nx));
       });
+      // --- glissières : du côté où le terrain plonge (cols, corniches) et sur les ponts ---
+      let rail = null;
+      if (r.rt >= 1 && r.rt <= 6 && !(r.flags & 8)) {
+        const RP = [], bridge = r.flags & 2;
+        this.walk(p, 2.5, 1.25, (x, y, tx, ty) => RP.push(x, y, tx, ty));
+        const n2 = RP.length / 4;
+        if (n2 && r.bb[2] >= x0 - 20 && r.bb[0] <= x1 + 20 && r.bb[3] >= y0 - 20 && r.bb[1] <= y1 + 20) {
+          rail = [new Uint8Array(n2), new Uint8Array(n2)];
+          let urb = -1, urbI = -99;
+          for (let i = 0; i < n2; i++) {
+            const x = RP[4 * i], y = RP[4 * i + 1], tx = RP[4 * i + 2], ty = RP[4 * i + 3];
+            if (bridge) { rail[0][i] = rail[1][i] = 1; continue; }
+            const a0 = World.alt(x, y), d = hw + 9;
+            for (const sd of [0, 1]) { const g = sd ? 1 : -1; if (a0 - World.alt(x - ty * g * d, y + tx * g * d) > 2.6) rail[sd][i] = 1; }
+            if ((rail[0][i] || rail[1][i]) && (i - urbI > 6 ? (urbI = i, urb = this.urban(x, y)) : urb)) rail[0][i] = rail[1][i] = 0;   // pas en ville
+          }
+          // continuité : on bouche les trous de moins de 8 m, on enlève les bouts de moins de 8 m
+          for (const A of rail) {
+            for (let i = 0; i < n2;) { if (A[i]) { i++; continue; } let j = i; while (j < n2 && !A[j]) j++; if (i > 0 && j < n2 && j - i <= 3) A.fill(1, i, j); i = j; }
+            for (let i = 0; i < n2;) { if (!A[i]) { i++; continue; } let j = i; while (j < n2 && A[j]) j++; if (j - i < 3 && !bridge) A.fill(0, i, j); i = j; }
+          }
+          for (let i = 0; i < n2; i++) for (const sd of [0, 1]) {
+            if (!rail[sd][i]) continue;
+            const g = sd ? 1 : -1, tx = RP[4 * i + 2], ty = RP[4 * i + 3], px = RP[4 * i] - ty * g * (hw + 0.5), py = RP[4 * i + 1] + tx * g * (hw + 0.5);
+            if (px < x0 || px >= x1 || py < y0 || py >= y1 || World.landAt(px, py) === 251) continue;
+            out.push({ kind: 'gr', x: px, y: py, a: Math.atan2(ty, tx) + (sd ? 0 : Math.PI), id: 'gr:' + Math.round(px * 4) + ':' + Math.round(py * 4) });
+          }
+        }
+      }
+      const railAt = (sd, s) => { if (!rail) return 0; const i = Math.round((s - 1.25) / 2.5); return rail[sd][clamp(i, 0, rail[sd].length - 1)]; };
       // --- routes de campagne : balises J6, virages ---
       if (r.rt < 2 || r.rt > 6 || (r.flags & 8)) continue;
       const S = [], X = [], Y = [], Hd = [];
@@ -1066,7 +1102,8 @@ const Furn = {
       if (r.rt <= 5) for (let i = 0; i < n; i += 12) {   // tous les ~48 m, des deux côtés
         if (!near(i) || S[i] < 10 || S[n - 1] - S[i] < 10 || this.urban(X[i], Y[i])) continue;
         const tx = Math.cos(Hd[i]), ty = Math.sin(Hd[i]);
-        add('j6', X[i], Y[i], -ty, tx, hw + 0.9, Hd[i]); add('j6', X[i], Y[i], ty, -tx, hw + 0.9, Hd[i] + Math.PI);
+        if (!railAt(1, S[i])) add('j6', X[i], Y[i], -ty, tx, hw + 0.9, Hd[i]);   // sur une glissière, pas de balise au sol
+        if (!railAt(0, S[i])) add('j6', X[i], Y[i], ty, -tx, hw + 0.9, Hd[i] + Math.PI);
       }
       // virages serrés : changement de cap > 70° sur 28 m
       const W = 7; let last = -1e9;
@@ -2003,8 +2040,16 @@ function collide() {
       if (d < R + tr && d > 1e-3) { const pen = R + tr - d; if (!best || pen > best.pen) best = { pen, nx: dx / d, ny: dy / d }; }
     }
     // mobilier : mâts solides, panneaux et balises renversés au passage
-    Furn.query(cx - 3, cy - 3, cx + 3, cy + 3, p => {
-      const dx = cx - p.x, dy = cy - p.y, d = Math.hypot(dx, dy);
+    Furn.query(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, p => {
+      let dx = cx - p.x, dy = cy - p.y;
+      if (p.kind === 'gr') {   // glissière : segment de 2,6 m
+        const ux = Math.cos(p.a), uy = Math.sin(p.a), u = clamp(dx * ux + dy * uy, -1.3, 1.3);
+        dx -= ux * u; dy -= uy * u;
+        const d = Math.hypot(dx, dy);
+        if (d < R + 0.15 && d > 1e-3) { const pen = R + 0.15 - d; if (!best || pen > best.pen) best = { pen, nx: dx / d, ny: dy / d }; }
+        return;
+      }
+      const d = Math.hypot(dx, dy);
       if (FURN_SOLID[p.kind]) { if (d < R + 0.2 && d > 1e-3) { const pen = R + 0.2 - d; if (!best || pen > best.pen) best = { pen, nx: dx / d, ny: dy / d }; } }
       else if (d < R + 0.3) Furn.knock(p);
     });
