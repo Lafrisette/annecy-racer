@@ -867,12 +867,18 @@ const FURN_SOLID = { lamp: 1, lan: 1, tl: 1 };     // les autres se renversent
 const FC = { R: 0xc8202a, W: 0xf0f0ea, K: 0x22242a, B: 0x1f4f9e, G: 0x8d9196 };
 // panneau dans le plan (y, z), face avant tournée vers +x ; rows[0] = rangée du haut,
 // lue telle que la voit quelqu'un placé devant le panneau
-function vPlate(v, xb, cy, z0, rows) {
+function vPlate(v, xb, cy, z0, rows, back) {
   const H = rows.length, Wd = rows[0].length, y0 = Math.round(cy - Wd / 2);
   for (let r = 0; r < H; r++) for (let c = 0; c < Wd; c++) {
     const ch = rows[r][c]; if (ch === '.') continue;
     const y = y0 + (Wd - 1 - c), z = z0 + H - 1 - r;
-    v.set(xb - 1, y, z, FC.G); v.set(xb, y, z, FC.G); v.set(xb + 1, y, z, FC[ch], ch === 'W' ? 2 : 1);   // dos gris sur 2 voxels : de dos on ne voit pas la face   // blanc rétroréfléchissant : pas d'ombrage
+    // une seule épaisseur : la face pour qui arrive devant, le dos gris (liseré de couleur au bord) sinon
+    const edge = back && (r === 0 || c === 0 || c === Wd - 1 || rows[r - 1][c] === '.' || rows[r][c - 1] === '.' || rows[r][c + 1] === '.');
+    // deux voxels d'épaisseur de la même couleur : un seul se trouerait une fois tourné
+    for (const x of [xb, xb + 1]) {
+      if (back) v.set(x, y, z, edge ? shadeCol(FC[ch], 0.8) : FC.G);
+      else v.set(x, y, z, FC[ch], ch === 'W' ? 2 : 1);   // blanc rétroréfléchissant : pas d'ombrage
+    }   // blanc rétroréfléchissant : pas d'ombrage
   }
 }
 function chevRows(right) {   // trois chevrons « > » blancs sur fond bleu (pointe vers le virage)
@@ -912,21 +918,22 @@ function vLight(state) {   // feu tricolore, face vers +x
   for (const [z, s, off, on] of L) { v.box(6, 2, z, 7, 5, z + 3, state === s ? on : off, state === s ? 2 : 1); v.box(7, 2, z + 3, 8, 5, z + 4, K); }   // lampe + visière
   return v;
 }
-function vSign(rows) {   // panneau sur poteau
-  const v = new Vox(13, 13, 6 + rows.length + 1);
-  v.box(6, 6, 0, 7, 7, 6, 0x9aa0a6);
-  vPlate(v, 6, 6.5, 6, rows);
+function vSign(rows, back) {   // panneau sur poteau
+  // poteau de 2×2 voxels : un seul voxel disparaît une fois tourné au plus proche voisin
+  const v = new Vox(13, 13, 9 + rows.length + 1), PZ = 9;
+  v.box(4, 6, 0, 6, 8, PZ + 1, 0x7d8389);   // s'arrête sous la plaque : plus haut, il déborderait sur la face
+  vPlate(v, 6, 7, PZ, rows, back);
   return v;
 }
-function vChevron(right) {   // balise J4 multichevrons, sur deux pieds
-  const v = new Vox(14, 14, 9);
-  for (const y of [3, 10]) v.box(6, y, 0, 7, y + 1, 3, 0x9aa0a6);
-  vPlate(v, 6, 7, 3, chevRows(right));
+function vChevron(right, back) {   // balise J4 multichevrons, sur deux pieds
+  const v = new Vox(14, 14, 11);
+  for (const y of [2, 10]) v.box(4, y, 0, 6, y + 2, 5, 0x7d8389);
+  vPlate(v, 6, 7, 4, chevRows(right), back);
   return v;
 }
 function vJ6() {   // balise de bord de route
-  const v = new Vox(3, 3, 6);
-  v.box(1, 1, 0, 2, 2, 6, 0xeeeeea); v.box(1, 1, 3, 2, 2, 4, 0x1c1c20);
+  const v = new Vox(4, 4, 6);
+  v.box(1, 1, 0, 3, 3, 6, 0xeeeeea); v.box(1, 1, 3, 3, 3, 4, 0x1c1c20);
   return v;
 }
 // ombre portée pré-tournée sur N orientations (repère monde : le soleil ne tourne pas)
@@ -946,10 +953,13 @@ function buildFurnModels() {
   const mk = v => bakeShadowRot(bakeModel(v.toModel(), 32), 32);
   FURN.lamp = mk(vLamp()); FURN.lan = mk(vLantern());
   FURN.tl_r = mk(vLight('r')); FURN.tl_a = mk(vLight('a')); FURN.tl_g = mk(vLight('g'));
-  FURN.stop = mk(vSign(['...WWWWW...', '..WRRRRRW..', '.WRRRRRRRW.', 'WRWWRWRWWRW', 'WRWRRWRWWRW', 'WRWWRWRWRRW', '.WRRRRRRRW.', '..WRRRRRW..', '...WWWWW...']));
-  FURN.yield = mk(vSign(['RRRRRRRRR', 'RWWWWWWWR', '.RWWWWWR.', '.RWWWWWR.', '..RWWWR..', '..RWWWR..', '...RWR...', '....R....']));
-  FURN.a1 = mk(vSign(['....R....', '...RWR...', '...RKR...', '..RWKWR..', '..RWKWR..', '.RWWWWWR.', '.RWWKWWR.', 'RRRRRRRRR']));
-  FURN.j4r = mk(vChevron(true)); FURN.j4l = mk(vChevron(false));
+  const SIGNS = {
+    stop: ['...WWWWW...', '..WRRRRRW..', '.WRRRRRRRW.', 'WRWWRWRWWRW', 'WRWRRWRWWRW', 'WRWWRWRWRRW', '.WRRRRRRRW.', '..WRRRRRW..', '...WWWWW...'],
+    yield: ['RRRRRRRRR', 'RWWWWWWWR', '.RWWWWWR.', '.RWWWWWR.', '..RWWWR..', '..RWWWR..', '...RWR...', '....R....'],
+    a1: ['....R....', '...RWR...', '...RKR...', '..RWKWR..', '..RWKWR..', '.RWWWWWR.', '.RWWKWWR.', 'RRRRRRRRR'],
+  };
+  for (const k in SIGNS) { FURN[k] = mk(vSign(SIGNS[k])); FURN[k + '_b'] = mk(vSign(SIGNS[k], true)); }
+  for (const [k, r] of [['j4r', true], ['j4l', false]]) { FURN[k] = mk(vChevron(r)); FURN[k + '_b'] = mk(vChevron(r, true)); }
   FURN.j6 = mk(vJ6());
 }
 // état d'un feu : deux groupes d'axes qui alternent, avec un court rouge intégral
@@ -957,7 +967,11 @@ function tlState(p) {
   const c = ((time + p.ph) % 26 + (p.g ? 13 : 0)) % 26;
   return c < 10 ? 'g' : c < 12.5 ? 'a' : 'r';
 }
-function furnModel(p) { return p.kind === 'tl' ? FURN['tl_' + tlState(p)] : FURN[p.kind]; }
+function furnModel(p) {
+  if (p.kind === 'tl') return FURN['tl_' + tlState(p)];
+  const m = FURN[p.kind], b = FURN[p.kind + '_b'];
+  return b && Math.sin(p.a + cam.phi) < 0 ? b : m;   // face tournée vers le haut de l'écran : on en voit le dos
+}
 
 const Furn = {
   cells: new Map(), knocked: new Set(), jIdx: new Map(),
