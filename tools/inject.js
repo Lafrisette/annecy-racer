@@ -10,7 +10,9 @@ const tpl = fs.readFileSync(path.join(ROOT, 'game', 'template.html'), 'utf8');
   try { new Function(tpl.slice(a + 8, b)); } catch (e) { console.error('[inject] erreur de syntaxe dans game/template.html :', e.message); process.exit(1); } }
 const { meta, blob } = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', `${id}.map.json`), 'utf8'));
 // "</" est neutralisé pour ne pas fermer la balise <script> par accident
-const html = tpl.replace('/*MAPMETA*/', () => JSON.stringify(meta).replace(/<\//g, '<\\/')).replace('/*MAPBLOB*/', () => blob);
+const pkf = path.join(ROOT, 'data', `${id}.parkings.json`), parkings = fs.existsSync(pkf) ? fs.readFileSync(pkf, 'utf8') : '[]';
+const html = tpl.replace('/*MAPMETA*/', () => JSON.stringify(meta).replace(/<\//g, '<\\/')).replace('/*MAPBLOB*/', () => blob)
+  .replace('/*PARKINGS*/', () => parkings.replace(/<\//g, '<\\/'));
 fs.mkdirSync(path.join(ROOT, 'dist'), { recursive: true });
 const out = path.join(ROOT, 'dist', `${id}-racer.html`);
 fs.writeFileSync(out, html);

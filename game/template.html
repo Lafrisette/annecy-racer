@@ -57,6 +57,7 @@
 <!-- Données de carte injectées par tools/inject.js -->
 <script id="mapmeta" type="application/json">/*MAPMETA*/</script>
 <script id="mapblob" type="text/plain">/*MAPBLOB*/</script>
+<script id="parkings" type="application/json">/*PARKINGS*/</script>
 
 <script>
 'use strict';
@@ -162,6 +163,7 @@ const World = {
   M: null, W: 0, H: 0, IC: 256,   // taille de cellule d'index (m)
   init(M) {
     this.M = M; this.W = M.meta.width; this.H = M.meta.height;
+    Parking.prep(M);   // rampes des parkings souterrains : avant l'index
     this.LAND = Object.fromEntries(M.meta.land.map((n, i) => [n, i]));
     this.RT = Object.fromEntries(M.meta.roads.map((n, i) => [n, i]));
     this.gx = Math.ceil(this.W / this.IC) + 1; this.gy = Math.ceil(this.H / this.IC) + 1;
@@ -396,6 +398,19 @@ const Ground = {
         g.strokeStyle = 'rgba(60,58,54,0.35)'; g.lineWidth = 9.6; g.stroke();
         g.strokeStyle = setPat(Tex.yard, k); g.lineWidth = 9; g.stroke();
         g.lineJoin = 'miter';
+      }
+    }
+    // a'') parkings de surface : enrobé, puis marquage des places
+    {
+      const lots = []; Parking.lotsIn(x0, y0, x1, y1, false, L => lots.push(L));
+      if (lots.length) {
+        g.fillStyle = setPat(Tex.land.parking, k); g.beginPath(); for (const L of lots) tracePath(g, L.rings[0], true); g.fill();
+        g.strokeStyle = 'rgba(60,58,54,0.35)'; g.lineWidth = Math.max(0.3, 0.8 / S); g.stroke();
+        if (S >= 0.5) {
+          g.strokeStyle = 'rgba(236,234,222,0.75)'; g.lineWidth = Math.max(0.14, 0.7 / S); g.lineCap = 'butt'; g.beginPath();
+          for (const L of lots) for (const q of L.lines) { g.moveTo(q[0], q[1]); g.lineTo(q[2], q[3]); }
+          g.stroke(); g.lineCap = 'round';
+        }
       }
     }
     // b) trous pour l'eau (lac, rivières) : la couche d'eau animée passe dessous
@@ -1958,6 +1973,155 @@ function drawGroundRot(vb) {
 /* --- objets : collecte (grille spatiale), ombres, tri, dessin --- */
 const NOBM = { bytes: 0 }, _items = [];
 let frameStats = { trees: 0, furn: 0, blds: 0, bakes: 0 };
+/* =====================================================================
+ * 9 sexies. PARKINGS — places marquées et voitures garées
+ *   Parkings de surface : les zones « parking » du sol reçoivent des places
+ *   (2,5 × 5 m, allées de 6 m, dans le sens du plus long côté) et des
+ *   voitures garées, solides. Parkings souterrains (IGN) reliés à un tunnel :
+ *   dalle au niveau −1 sous le bâtiment, rampe depuis le tunnel, piliers.
+ * ===================================================================== */
+const PK_UG = ['Parking Courier'];   // souterrains dont l'entrée est dans un tunnel
+function polyArea(p) { let a = 0; for (let i = 0, n = p.length; i < n; i += 2) { const j = (i + 2) % n; a += p[i] * p[j + 1] - p[j] * p[i + 1]; } return Math.abs(a) / 2; }
+function inRings(rings, x, y) {
+  let ins = false;
+  for (const p of rings) for (let i = 0, n = p.length, j = n - 2; i < n; j = i, i += 2) {
+    const xi = p[i], yi = p[i + 1], xj = p[j], yj = p[j + 1];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) ins = !ins;
+  }
+  return ins;
+}
+// distance d'un point au bord d'un polygone, et point du bord le plus proche
+function polyEdge(p, x, y) {
+  let md = 1e9, qx = 0, qy = 0;
+  for (let i = 0, n = p.length, j = n - 2; i < n; j = i, i += 2) {
+    const ax = p[j], ay = p[j + 1], ex = p[i] - ax, ey = p[i + 1] - ay, L2 = ex * ex + ey * ey || 1, u = clamp(((x - ax) * ex + (y - ay) * ey) / L2, 0, 1);
+    const X = ax + ex * u, Y = ay + ey * u, d = Math.hypot(x - X, y - Y); if (d < md) { md = d; qx = X; qy = Y; }
+  }
+  return { d: md, x: qx, y: qy };
+}
+const Parking = {
+  surf: [], ug: [], models: [], t0: 0,
+  // avant l'index spatial : rampe d'accès des souterrains (route de service en tunnel, niveau −1)
+  prep(M) {
+    let list = []; try { list = JSON.parse(document.getElementById('parkings').textContent); } catch (e) { }
+    if (!Array.isArray(list)) list = [];
+    const mt = M.meta, X = lon => (lon - mt.bbox[1]) * mt.kx, Y = lat => (mt.bbox[2] - lat) * mt.ky;
+    // parkings de surface : contours IGN réels (pas les simples emplacements « fictifs »), hors souterrains
+    for (const pk of list) {
+      if (pk.f || pk.ug || PK_UG.includes(pk.n) || pk.r.length < 4) continue;
+      const ring = []; for (const c of pk.r) ring.push(X(c[0]), Y(c[1]));
+      const A = polyArea(ring); if (A < 150 || A > 60000) continue;
+      this.surf.push({ n: pk.n, rings: [ring], bb: bboxOf([ring]), A });
+    }
+    // contours en double (l'IGN décrit parfois deux fois le même parking) : on garde le plus grand
+    this.surf.sort((p, q) => q.A - p.A);
+    const cen = L => { const r = L.rings[0]; let x = 0, y = 0; for (let i = 0; i < r.length; i += 2) { x += r[i]; y += r[i + 1]; } return [x / (r.length / 2), y / (r.length / 2)]; };
+    this.surf = this.surf.filter((L, i, all) => { const c = cen(L); return !all.slice(0, i).some(K => inRings(K.rings, c[0], c[1]) || (() => { const k = cen(K); return inRings(L.rings, k[0], k[1]); })()); });
+    for (const pk of list) {
+      if (!PK_UG.includes(pk.n) || this.ug.some(u => u.n === pk.n)) continue;
+      const cx = pk.r.reduce((s, c) => s + X(c[0]), 0) / pk.r.length, cy = pk.r.reduce((s, c) => s + Y(c[1]), 0) / pk.r.length;
+      // la dalle suit le bâtiment au-dessus : le plus grand à moins de 80 m
+      let best = null;
+      for (const b of M.blds) { if (b.bb[2] < cx - 80 || b.bb[0] > cx + 80 || b.bb[3] < cy - 80 || b.bb[1] > cy + 80) continue; const A = polyArea(b.pts); if (!best || A > best.A) best = { A, b }; }
+      if (!best || best.A < 1500) continue;
+      const poly = Array.from(best.b.pts), pcx = poly.reduce((s, v, i) => i & 1 ? s : s + v, 0) / (poly.length / 2), pcy = poly.reduce((s, v, i) => i & 1 ? s + v : s, 0) / (poly.length / 2);
+      // tunnel le plus proche : l'entrée part de lui, à angle droit, vers l'intérieur de la dalle
+      let T = null;
+      for (const r of M.roads) if (r.flags & 4 && r.rt <= 6) { const q = roadNear(r, pcx, pcy); if (!T || q.d < T.d) { T = q; T.r = r; } }
+      if (!T || T.d > 260) continue;
+      const hwT = (T.r.width > 0 ? T.r.width + 1 : ROAD_STYLE[T.r.rt].w) / 2;
+      let tx = 1, ty = 0; { const P = T.r.pts; let md = 1e9; for (let i = 0; i + 3 < P.length; i += 2) { const q = roadNear({ pts: [P[i], P[i + 1], P[i + 2], P[i + 3]] }, T.x, T.y); if (q.d < md) { md = q.d; const l = Math.hypot(P[i + 2] - P[i], P[i + 3] - P[i + 1]) || 1; tx = (P[i + 2] - P[i]) / l; ty = (P[i + 3] - P[i + 1]) / l; } } }
+      let nx = -ty, ny = tx; if (nx * (pcx - T.x) + ny * (pcy - T.y) < 0) { nx = -nx; ny = -ny; }
+      const pts = [T.x, T.y, T.x + nx * (hwT + 5), T.y + ny * (hwT + 5), T.x + nx * (hwT + 16), T.y + ny * (hwT + 16)];
+      // bandes des tunnels qui passent sous le bâtiment : hors de la dalle (mur entre le tunnel et le parking)
+      const tun = M.roads.filter(r => r.flags & 4 && r.rt <= 6 && r.bb[2] > best.b.bb[0] - 20 && r.bb[0] < best.b.bb[2] + 20 && r.bb[3] > best.b.bb[1] - 20 && r.bb[1] < best.b.bb[3] + 20)
+        .map(r => ({ r, w: (r.width > 0 ? r.width + 1 : ROAD_STYLE[r.rt].w) / 2 + 1.5 }));
+      let ni = mt.names.indexOf(pk.n); if (ni < 0) { mt.names.push(pk.n); ni = mt.names.length - 1; }
+      M.roads.push({ rt: 7, flags: 4, lanes: 2, layer: -1, name: ni, maxspeed: 0, width: 6, pts, bb: bboxOf([pts]), synth: 1 });
+      this.ug.push({ n: pk.n, poly, rings: [poly], bb: bboxOf([poly]), ramp: pts, tun });
+    }
+  },
+  init() {
+    const rnd = mulberry32(777);
+    for (const T of TRAFFIC_TYPES) for (let i = 0; i < 3; i++) {
+      const cols = T.colors || TRAFFIC_COLORS, color = cols[Math.floor(rnd() * cols.length)];
+      const m = bakeShadowRot(bakeModel(carVox(Object.assign({}, T, { color, stripe: false, spoiler: false })), 32), 32);
+      m.T = T; for (let k = 0; k < T.p; k++) this.models.push(m);
+    }
+    // pilier de parking : béton, pied rayé jaune et noir
+    const v = new Vox(5, 5, 26); v.box(0, 0, 0, 5, 5, 26, (x, y, z) => z < 6 ? ((z >> 1) & 1 ? 0xe8c31e : 0x222226) : 0x9a9a98);
+    this.pillar = bakeModel(v.toModel(), 32);
+    for (const u of this.ug) this.layout(u, true);
+  },
+  // places d'un parking : orientation du plus long côté, rangées dos à dos, allées de 6 m
+  layout(L, ug) {
+    const P = L.rings[0], n = P.length; let th = 0, Lm = 0;
+    for (let i = 0, j = n - 2; i < n; j = i, i += 2) { const l = Math.hypot(P[i] - P[j], P[i + 1] - P[j + 1]); if (l > Lm) { Lm = l; th = Math.atan2(P[i + 1] - P[j + 1], P[i] - P[j]); } }
+    const c = Math.cos(th), s = Math.sin(th);
+    let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
+    for (let i = 0; i < n; i += 2) { const u = P[i] * c + P[i + 1] * s, v = -P[i] * s + P[i + 1] * c; u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v); }
+    const W = (u, v) => [u * c - v * s, u * s + v * c], SW = 2.5, SD = 5, PER = 16;
+    const stalls = [], lines = [], pillars = [], occ = ug ? 0.65 : 0.5;
+    const nearRamp = (x, y) => ug && roadDist({ pts: L.ramp }, x, y) < 7;
+    const ok = (x, y) => (ug ? this.inSlab(L, x, y) : inRings(L.rings, x, y) && World.landAt(x, y) < 250);
+    for (let b = v0 + (ug ? 1 : 0.4); b + SD <= v1; b += PER) for (const band of [0, 1]) {
+      const va = b + band * SD, vb = va + SD; if (vb > v1 - 0.3) continue;
+      let k = 0;
+      for (let ua = u0 + 0.5; ua + SW <= u1 - 0.3; ua += SW, k++) {
+        const C = [W(ua, va), W(ua + SW, va), W(ua, vb), W(ua + SW, vb)], M = W(ua + SW / 2, (va + vb) / 2);
+        if (!C.every(q => ok(q[0], q[1])) || !ok(M[0], M[1]) || nearRamp(M[0], M[1])) continue;
+        const h = hash2(Math.round(M[0] * 3), Math.round(M[1] * 3));
+        const st = { x: M[0], y: M[1], a: th + (band ? Math.PI / 2 : -Math.PI / 2) + (h - 0.5) * 0.08, m: h < occ ? this.models[Math.floor(hash2(Math.round(M[0]), Math.round(M[1] * 7)) * this.models.length)] : null };
+        stalls.push(st);
+        // lignes : les deux côtés et le fond de la place
+        const fb = band ? vb : va, bk = band ? va : vb;
+        lines.push([...W(ua, fb), ...W(ua, bk)], [...W(ua + SW, fb), ...W(ua + SW, bk)], [...W(ua, bk), ...W(ua + SW, bk)]);
+        if (ug && band === 0 && k % 3 === 0) { const q = W(ua, vb); if (ok(q[0], q[1]) && !nearRamp(q[0], q[1])) pillars.push({ x: q[0], y: q[1] }); }
+      }
+    }
+    L.stalls = stalls; L.lines = lines; L.pillars = pillars;
+    return L;
+  },
+  // parkings de surface dans un rectangle ; places calculées à la demande (soft : dans un budget de temps)
+  lotsIn(x0, y0, x1, y1, soft, fn) {
+    for (const L of this.surf) {
+      if (L.bb[2] < x0 || L.bb[0] > x1 || L.bb[3] < y0 || L.bb[1] > y1) continue;
+      if (!L.stalls) { if (soft && performance.now() - this.t0 > 3) continue; this.layout(L, false); }
+      fn(L);
+    }
+  },
+  lotAt(x, y) { for (const L of this.surf) if (x >= L.bb[0] && x <= L.bb[2] && y >= L.bb[1] && y <= L.bb[3] && inRings(L.rings, x, y)) return L; return null; },
+  // dans la dalle : sous le bâtiment, hors des bandes de tunnel
+  inSlab(u, x, y) {
+    if (!inRings(u.rings, x, y)) return false;
+    for (const t of u.tun) if (roadDist(t.r, x, y) < t.w) return false;
+    return true;
+  },
+  slabAt(x, y) { for (const u of this.ug) if (x >= u.bb[0] && x <= u.bb[2] && y >= u.bb[1] && y <= u.bb[3] && this.inSlab(u, x, y)) return u; return null; },
+  // mur le plus proche dans la dalle (contour ou mur du tunnel)
+  slabWall(u, x, y) {
+    let e = polyEdge(u.poly, x, y), d = e.d, nx = x - e.x, ny = y - e.y;
+    for (const t of u.tun) { const q = roadNear(t.r, x, y), w = q.d - t.w; if (w < d) { d = w; nx = x - q.x; ny = y - q.y; } }
+    const l = Math.hypot(nx, ny) || 1; return { d, nx: nx / l, ny: ny / l };
+  },
+};
+// voitures garées et piliers comme obstacles : renvoie la plus forte pénétration
+function parkedHit(list, pillars, cx, cy, R, best) {
+  for (const s of list) {
+    if (!s.m || Math.abs(s.x - cx) > 4 || Math.abs(s.y - cy) > 4) continue;
+    const ux = Math.cos(s.a), uy = Math.sin(s.a), o = s.m.T.len * 0.27, r2 = s.m.T.wid * 0.5;
+    for (const sd of [1, -1]) {
+      const dx = cx - s.x - ux * o * sd, dy = cy - s.y - uy * o * sd, d = Math.hypot(dx, dy), pen = R + r2 - d;
+      if (pen > 0 && d > 1e-3 && (!best || pen > best.pen)) best = { pen, nx: dx / d, ny: dy / d };
+    }
+  }
+  if (pillars) for (const p of pillars) {
+    const dx = cx - p.x, dy = cy - p.y, d = Math.hypot(dx, dy), pen = R + 0.4 - d;
+    if (pen > 0 && d > 1e-3 && (!best || pen > best.pen)) best = { pen, nx: dx / d, ny: dy / d };
+  }
+  return best;
+}
+
 function renderWorld() {
   camMatrix();
   const W = V.W, H = V.H, phi = cam.phi;
@@ -1980,6 +2144,15 @@ function renderWorld() {
     if (sx < -b.ax || sx > W + b.ax || sy < -6 || sy > H + b.ay) return;
     items.push({ k: sy, ty: 3, m, sx, sy, a: p.a });
   }, true);
+  // voitures garées
+  Parking.t0 = performance.now();
+  Parking.lotsIn(x0, y0, x1, y1, true, L => {
+    for (const st of L.stalls) {
+      if (!st.m) continue; const sx = scrX(st.x, st.y), sy = scrY(st.x, st.y), b = st.m.bake;
+      if (sx < -b.ax || sx > W + b.ax || sy < -6 || sy > H + b.ay) continue;
+      items.push({ k: sy + 2, ty: 3, m: st.m, sx, sy, a: st.a });
+    }
+  });
   frameStats.furn = items.length - frameStats.trees;
   // circulation
   for (const c of Traffic.cars) {
@@ -2082,6 +2255,18 @@ function renderWorld() {
     ctx.globalAlpha = u; ctx.setTransform(cam.a, cam.b, cam.c, cam.d, cam.e, cam.f);
     const T = World.query('roads', x0 - 30, y0 - 30, x1 + 30, y1 + 30).map(id => World.M.roads[id]).filter(r => r.flags & 4 && DRIVABLE(r.rt));
     ctx.lineCap = ctx.lineJoin = 'round';
+    // dalles des parkings souterrains : murs, sol de béton, places, éclairage
+    const SL = Parking.ug.filter(u => u.bb[2] > x0 && u.bb[0] < x1 && u.bb[3] > y0 && u.bb[1] < y1);
+    for (const u of SL) {
+      ctx.beginPath(); tracePath(ctx, u.poly, true);
+      ctx.lineJoin = 'miter'; ctx.strokeStyle = '#5b5a58'; ctx.lineWidth = 3; ctx.stroke(); ctx.lineJoin = 'round';
+      ctx.fillStyle = '#58595c'; ctx.fill();
+      ctx.strokeStyle = 'rgba(236,230,200,0.7)'; ctx.lineWidth = 0.15; ctx.lineCap = 'butt'; ctx.beginPath();
+      for (const q of u.lines) { ctx.moveTo(q[0], q[1]); ctx.lineTo(q[2], q[3]); } ctx.stroke(); ctx.lineCap = 'round';
+      ctx.save(); ctx.beginPath(); tracePath(ctx, u.poly, true); ctx.clip(); ctx.fillStyle = 'rgba(255,240,205,0.07)';
+      for (let gy = Math.floor(u.bb[1] / 8) * 8; gy < u.bb[3]; gy += 8) for (let gx = Math.floor(u.bb[0] / 8) * 8; gx < u.bb[2]; gx += 8) { ctx.beginPath(); ctx.arc(gx + 4, gy + 4, 3.2, 0, TAU); ctx.fill(); }
+      ctx.restore();
+    }
     for (const [dw, col] of [[4, '#5b5a58'], [2.6, '#2c2c30']]) { ctx.strokeStyle = col; for (const r of T) { ctx.lineWidth = roadHW(r) * 2 + dw; ctx.beginPath(); tracePath(ctx, r.pts, false); ctx.stroke(); } }
     drawRoads(ctx, 2, x0, y0, x1, y1, r => r.flags & 4 && DRIVABLE(r.rt));
     // éclairage : flaques de lumière chaude tous les 8 m
@@ -2089,7 +2274,15 @@ function renderWorld() {
     for (const r of T) { ctx.lineWidth = roadHW(r) * 2 + 1; ctx.beginPath(); tracePath(ctx, r.pts, false); ctx.stroke(); }
     ctx.setLineDash([]); ctx.lineCap = 'round';
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    drawCarItem({ sx: csx, sy: csy }, 1); ctx.globalAlpha = 1;
+    // piliers, voitures garées et la voiture, de l'arrière vers l'avant
+    const U = [{ k: csy + 3, car: 1 }];
+    for (const u of SL) {
+      for (const st of u.stalls) if (st.m) U.push({ k: scrY(st.x, st.y) + 2, m: st.m, x: st.x, y: st.y, a: st.a });
+      for (const p of u.pillars) U.push({ k: scrY(p.x, p.y) + 1, m: Parking.pillar, x: p.x, y: p.y, a: 0 });
+    }
+    U.sort((p, q) => p.k - q.k);
+    for (const it of U) { if (it.car) drawCarItem({ sx: csx, sy: csy }, 1); else drawBaked(ctx, it.m, scrX(it.x, it.y), scrY(it.x, it.y), it.a + phi); }
+    ctx.globalAlpha = 1;
   }
 }
 function carDrawOpts(outline) {
@@ -2366,7 +2559,7 @@ function driveInput() {
 function carStep(dt, inp) {
   const C = Car, P = C.spec, ca = Math.cos(C.a), sa = Math.sin(C.a);
   let vf = C.vx * ca + C.vy * sa, vl = -C.vx * sa + C.vy * ca;
-  const S = C.surf = C.layer < 0 ? SURF.asphalt : surfaceAt(C.x, C.y);
+  const S = C.surf = C.layer < 0 || Parking.lotAt(C.x, C.y) ? SURF.asphalt : surfaceAt(C.x, C.y);
   // direction : suit l'entrée, se recentre toute seule
   const target = inp.st;
   C.steer += clamp(target - C.steer, -(target ? 4.5 : 7) * dt, (target ? 4.5 : 7) * dt);
@@ -2434,7 +2627,15 @@ function collide() {
         if (!nb || out < nb.out) nb = { out, q };
         const p = r.pts, n = p.length; if (Math.hypot(cx - p[0], cy - p[1]) < 6 || Math.hypot(cx - p[n - 2], cy - p[n - 1]) < 6) end = true;
       }
-      if (nb && nb.out > 0 && !end) { const l = nb.q.d || 1; best = { pen: nb.out, nx: (nb.q.x - cx) / l, ny: (nb.q.y - cy) / l }; }
+      if (nb) { const l = nb.q.d || 1; nb.nx = (nb.q.x - cx) / l; nb.ny = (nb.q.y - cy) / l; }
+      // dalle d'un parking souterrain : on peut rouler partout dedans, les murs sont son contour
+      const sl = Parking.slabAt(cx, cy);
+      if (sl) {
+        const e = Parking.slabWall(sl, cx, cy), out = R + 0.2 - e.d;
+        if (!nb || out < nb.out) nb = { out, nx: e.nx, ny: e.ny };
+        best = parkedHit(sl.stalls, sl.pillars, cx, cy, R, best);
+      }
+      if (nb && nb.out > 0 && !end && (!best || nb.out > best.pen)) best = { pen: nb.out, nx: nb.nx, ny: nb.ny };
     }
     if (!ug && !portal) for (const id of World.query('blds', cx - 4, cy - 4, cx + 4, cy + 4)) {
       const p = M.blds[id].pts, n = p.length / 2;
@@ -2474,6 +2675,8 @@ function collide() {
       if (FURN_SOLID[p.kind]) { if (d < R + 0.2 && d > 1e-3) { const pen = R + 0.2 - d; if (!best || pen > best.pen) best = { pen, nx: dx / d, ny: dy / d }; } }
       else if (d < R + 0.3) Furn.knock(p);
     });
+    // voitures garées des parkings de surface
+    if (!ug) Parking.lotsIn(cx - 5, cy - 5, cx + 5, cy + 5, false, L => { best = parkedHit(L.stalls, null, cx, cy, R, best); });
     if (!best) continue;
     C.x += best.nx * best.pen; C.y += best.ny * best.pen;
     const vn = C.vx * best.nx + C.vy * best.ny;
@@ -2667,6 +2870,7 @@ function updateDrive(dt) {
 let roadNameT = 0;
 function currentRoadName() {
   if (Car.layer < 0) {   // sous terre
+    const sl = Parking.slabAt(Car.x, Car.y); if (sl) return 'Niveau −1 · ' + sl.n;
     let best = null; for (const id of World.query('roads', Car.x - 20, Car.y - 20, Car.x + 20, Car.y + 20)) { const r = World.M.roads[id]; if (r.flags & 4) { const d = roadDist(r, Car.x, Car.y); if (!best || d < best.d) best = { d, r }; } }
     return 'Niveau −1 · ' + ((best && World.M.meta.names[best.r.name]) || 'tunnel');
   }
@@ -2760,7 +2964,7 @@ function frame(now) {
     World.init(M); initTrees(); initSurfaces();
     progress(0.9, 'Modèles en voxels…');
     await new Promise(r => setTimeout(r, 0));
-    buildTreeModels(); buildFurnModels(); Furn.init(); carModel = carVox(CAR_SPEC); Traffic.init();
+    buildTreeModels(); buildFurnModels(); Furn.init(); carModel = carVox(CAR_SPEC); Traffic.init(); Parking.init();
     V.zi = (Store.get('view', {}) || {}).zi || 0;
     resize(); addEventListener('resize', resize);
     buildHud(); buildTunePanel();
