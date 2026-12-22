@@ -24,6 +24,9 @@
   #speedo .u{font-size:12px;opacity:.85}
   #speedo .bar{width:150px;height:7px;background:rgba(0,0,0,.5);border:1px solid rgba(255,211,107,.5);margin:6px 0 0 auto}
   #speedo .bar i{display:block;height:100%;background:linear-gradient(90deg,#ff9a3c,#ffd36b)}
+  #town{position:fixed;top:40px;left:50%;transform:translateX(-50%) scale(.85);background:#f4f4ef;color:#141414;border:4px solid #c8202a;border-radius:7px;padding:5px 20px;font:bold 22px ui-monospace,Menlo,Consolas,monospace;letter-spacing:2px;text-transform:uppercase;opacity:0;transition:opacity .35s,transform .35s;pointer-events:none;z-index:4;white-space:nowrap}
+  #town.show{opacity:1;transform:translateX(-50%) scale(1)}
+  #town.out{background:linear-gradient(to top right,transparent calc(50% - 3px),#c8202a calc(50% - 3px),#c8202a calc(50% + 3px),transparent calc(50% + 3px)),#f4f4ef}
   #road{top:10px;left:50%;transform:translateX(-50%);text-align:center;font-size:14px}
   #touch{position:fixed;inset:0;pointer-events:none;display:none}
   #touch.on{display:block}
@@ -46,6 +49,7 @@
 <div id="attr"></div>
 <div id="speedo" class="hud"><div class="v" id="spd">0</div><div class="u">km/h · <span id="surf"></span></div><div class="bar"><i id="boostbar"></i></div></div>
 <div id="road" class="hud"></div>
+<div id="town"></div>
 <div id="tune" class="hidden"></div>
 <div id="touch"><div data-k="KeyA" style="left:16px">◀</div><div data-k="KeyD" style="left:92px">▶</div><div data-k="Space" style="right:168px;width:56px;height:56px;font-size:13px">FREIN<br>À MAIN</div><div data-k="KeyS" style="right:92px">▼</div><div data-k="KeyW" style="right:16px;bottom:90px">▲</div><div data-k="ShiftLeft" style="right:16px">⚡</div></div>
 <div id="loading"><div id="loadmsg">Chargement de la carte…</div><div class="bar"><i id="loadbar"></i></div></div>
@@ -867,18 +871,18 @@ const FURN_SOLID = { lamp: 1, lan: 1, tl: 1, gr: 1 };     // les autres se renve
 const FC = { R: 0xc8202a, W: 0xf0f0ea, K: 0x22242a, B: 0x1f4f9e, G: 0x8d9196 };
 // panneau dans le plan (y, z), face avant tournée vers +x ; rows[0] = rangée du haut,
 // lue telle que la voit quelqu'un placé devant le panneau
-function vPlate(v, xb, cy, z0, rows, back) {
+function vPlate(v, xb, cy, z0, rows, back, mirror) {   // mirror : face lue depuis l'arrière (dos d'un panneau à deux faces)
   const H = rows.length, Wd = rows[0].length, y0 = Math.round(cy - Wd / 2);
   for (let r = 0; r < H; r++) for (let c = 0; c < Wd; c++) {
     const ch = rows[r][c]; if (ch === '.') continue;
-    const y = y0 + (Wd - 1 - c), z = z0 + H - 1 - r;
+    const y = y0 + (mirror ? c : Wd - 1 - c), z = z0 + H - 1 - r;
     // une seule épaisseur : la face pour qui arrive devant, le dos gris (liseré de couleur au bord) sinon
     const edge = back && (r === 0 || c === 0 || c === Wd - 1 || rows[r - 1][c] === '.' || rows[r][c - 1] === '.' || rows[r][c + 1] === '.');
     // deux voxels d'épaisseur de la même couleur : un seul se trouerait une fois tourné
     for (const x of [xb, xb + 1]) {
       if (back) v.set(x, y, z, edge ? shadeCol(FC[ch], 0.8) : FC.G);
       else v.set(x, y, z, FC[ch], ch === 'W' ? 2 : 1);   // blanc rétroréfléchissant : pas d'ombrage
-    }   // blanc rétroréfléchissant : pas d'ombrage
+    }
   }
 }
 function chevRows(right) {   // trois chevrons « > » blancs sur fond bleu (pointe vers le virage)
@@ -918,11 +922,11 @@ function vLight(state) {   // feu tricolore, face vers +x
   for (const [z, s, off, on] of L) { v.box(6, 2, z, 7, 5, z + 3, state === s ? on : off, state === s ? 2 : 1); v.box(7, 2, z + 3, 8, 5, z + 4, K); }   // lampe + visière
   return v;
 }
-function vSign(rows, back) {   // panneau sur poteau
+function vSign(rows, back, backRows) {   // panneau sur poteau ; backRows : autre face au dos
   // poteau de 2×2 voxels : un seul voxel disparaît une fois tourné au plus proche voisin
-  const v = new Vox(13, 13, 9 + rows.length + 1), PZ = 9;
+  const v = new Vox(Math.max(13, rows[0].length + 3), Math.max(13, rows[0].length + 3), 9 + rows.length + 1), PZ = 9;
   v.box(4, 6, 0, 6, 8, PZ + 1, 0x7d8389);   // s'arrête sous la plaque : plus haut, il déborderait sur la face
-  vPlate(v, 6, 7, PZ, rows, back);
+  if (back && backRows) vPlate(v, 6, 7, PZ, backRows, false, true); else vPlate(v, 6, 7, PZ, rows, back);
   return v;
 }
 function vChevron(right, back) {   // balise J4 multichevrons, sur deux pieds
@@ -965,6 +969,10 @@ function buildFurnModels() {
     a1: ['....R....', '...RWR...', '...RKR...', '..RWKWR..', '..RWKWR..', '.RWWWWWR.', '.RWWKWWR.', 'RRRRRRRRR'],
   };
   for (const k in SIGNS) { FURN[k] = mk(vSign(SIGNS[k])); FURN[k + '_b'] = mk(vSign(SIGNS[k], true)); }
+  // entrée d'agglomération (EB10, deux lignes de « texte ») et, au dos, sortie (EB20, barre rouge)
+  const EB = ['RRRRRRRRRRRRRRR', 'RWWWWWWWWWWWWWR', 'RWKKKWKKWKKKKWR', 'RWWWWWWWWWWWWWR', 'RWWWKKWKKKWWWWR', 'RWWWWWWWWWWWWWR', 'RRRRRRRRRRRRRRR'];
+  const EB20 = EB.map((row, r) => row.split('').map((ch, c) => (r > 0 && r < 6 && c > 0 && c < 14 && Math.abs(c - (1 + (6 - r) * 2.2)) < 1.3) ? 'R' : ch).join(''));
+  FURN.eb = mk(vSign(EB)); FURN.eb_b = mk(vSign(EB, true, EB20));
   for (const [k, r] of [['j4r', true], ['j4l', false]]) { FURN[k] = mk(vChevron(r)); FURN[k + '_b'] = mk(vChevron(r, true)); }
   FURN.j6 = mk(vJ6()); FURN.gr = mk(vRail());
 }
@@ -1020,6 +1028,12 @@ const Furn = {
       const ck = Math.floor(J.x / IC) + ',' + Math.floor(J.y / IC);
       if (!this.jIdx.has(ck)) this.jIdx.set(ck, []); this.jIdx.get(ck).push(J);
     }
+  },
+  townName(x, y) {   // lieu habité le plus proche (ville, village, hameau), à moins de 1,5 km
+    if (!this.towns) this.towns = World.M.meta.pois.filter(p => p.k === 'town' || p.k === 'village' || p.k === 'hamlet' || p.k === 'city');
+    let best = null, bd = 1500 * 1500;
+    for (const p of this.towns) { const d = (p.x - x) ** 2 + (p.y - y) ** 2; if (d < bd) { bd = d; best = p; } }
+    return best && best.n;
   },
   urban(x, y) {
     const L = World.LAND; let n = 0;
@@ -1099,6 +1113,21 @@ const Furn = {
       this.walk(p, 4, 0, (x, y, tx, ty, s) => { S.push(s); X.push(x); Y.push(y); Hd.push(Math.atan2(ty, tx)); });
       const n = S.length; if (n < 3) continue;
       const near = i => X[i] >= x0 - 80 && X[i] < x1 + 80 && Y[i] >= y0 - 80 && Y[i] < y1 + 80;
+      // entrées / sorties d'agglomération : la route passe durablement (40 m) de la campagne au bâti
+      {
+        const U = [];
+        for (let i = 0; i < n; i += 2) U.push(near(i) ? (this.urban(X[i], Y[i]) ? 1 : 0) : -1);
+        for (let q = 5; q + 5 <= U.length; q++) {
+          if (U[q] < 0 || U[q - 1] < 0 || U[q] === U[q - 1]) continue;
+          let ok = true; for (let t = 1; t <= 5 && ok; t++) if (U[q - t] !== U[q - 1] || U[q + t - 1] !== U[q]) ok = false;
+          if (!ok) continue;
+          const enter = U[q] === 1, iu = (enter ? q : q - 1) * 2, ir = (enter ? q - 1 : q) * 2, name = this.townName(X[iu], Y[iu]);
+          if (!name) continue;
+          const tx = Math.cos(Hd[ir]), ty = Math.sin(Hd[ir]);
+          if (enter) add('eb', X[ir], Y[ir], -ty, tx, hw + 1.1, Hd[ir] + Math.PI, { name });                       // à droite de qui arrive en suivant le tracé
+          else if (!(r.flags & 1)) add('eb', X[ir], Y[ir], ty, -tx, hw + 1.1, Hd[ir], { name });                  // ou en le remontant
+        }
+      }
       if (r.rt <= 5) for (let i = 0; i < n; i += 12) {   // tous les ~48 m, des deux côtés
         if (!near(i) || S[i] < 10 || S[n - 1] - S[i] < 10 || this.urban(X[i], Y[i])) continue;
         const tx = Math.cos(Hd[i]), ty = Math.sin(Hd[i]);
@@ -2157,6 +2186,20 @@ function drawParts() {
   ctx.globalAlpha = 1;
 }
 
+/* --- panneau d'agglomération : bandeau avec le nom quand on passe devant --- */
+let townT = 0, townLast = '';
+function checkTownSigns(dt) {
+  const el = document.getElementById('town');
+  if (townT > 0 && (townT -= dt) <= 0) el.classList.remove('show');
+  Furn.query(Car.x - 12, Car.y - 12, Car.x + 12, Car.y + 12, p => {
+    if (p.kind !== 'eb') return;
+    const ux = Math.cos(p.a), uy = Math.sin(p.a), dx = Car.x - p.x, dy = Car.y - p.y, along = dx * ux + dy * uy;
+    if (Math.abs(along) > 3 || Math.abs(-uy * dx + ux * dy) > 12) return;   // on franchit la ligne du panneau
+    const v = Car.vx * ux + Car.vy * uy; if (Math.abs(v) < 1.5) return;
+    const key = p.id + (v < 0 ? '+' : '-'); if (key === townLast) return; townLast = key;
+    el.textContent = p.name; el.className = v < 0 ? 'show' : 'out show'; townT = 3;
+  });
+}
 function updateDrive(dt) {
   const inp = driveInput();
   physAcc += dt;
@@ -2218,7 +2261,7 @@ let fps = 60, last = performance.now(), saveT = 0;
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000); last = now; time += dt;
   fps = lerp(fps, 1 / Math.max(dt, 1e-3), 0.05);
-  if (mode === 'drive') updateDrive(dt); else if (mode === 'free') updateFree(dt); else updateMap(dt);
+  if (mode === 'drive') { updateDrive(dt); checkTownSigns(dt); } else if (mode === 'free') updateFree(dt); else updateMap(dt);
   if (mode === 'map') renderMap(); else renderWorld();
   if (flash > 0) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = `rgba(255,255,255,${clamp(flash, 0, 0.6)})`; ctx.fillRect(0, 0, V.W, V.H); }
   drawLabels();
@@ -2237,7 +2280,7 @@ function frame(now) {
     }
   }
   for (const id of ['info', 'help', 'tp']) document.getElementById(id).classList.toggle('hidden', !showHud);
-  for (const id of ['speedo', 'road']) document.getElementById(id).classList.toggle('hidden', !showHud || mode !== 'drive');
+  for (const id of ['speedo', 'road', 'town']) document.getElementById(id).classList.toggle('hidden', !showHud || mode !== 'drive');
   if ((saveT += dt) > 2) {
     saveT = 0;
     Store.set('cam', { x: Cam.x, y: Cam.y, zoom: Cam.zoom }); Store.set('free', { x: cam.x, y: cam.y, ang: cam.ang });
