@@ -1268,18 +1268,30 @@ const Furn = {
             for (let i = 0; i < n2;) { if (A[i]) { i++; continue; } let j = i; while (j < n2 && !A[j]) j++; if (i > 0 && j < n2 && j - i <= 3) A.fill(1, i, j); i = j; }
             for (let i = 0; i < n2;) { if (!A[i]) { i++; continue; } let j = i; while (j < n2 && A[j]) j++; if (j - i < 3 && !bridge) A.fill(0, i, j); i = j; }
           }
-          for (let i = 0; i < n2; i++) for (const sd of [0, 1]) {
-            if (!rail[sd][i]) continue;
-            const g = sd ? 1 : -1, tx = RP[4 * i + 2], ty = RP[4 * i + 3], px = RP[4 * i] - ty * g * (hw + 0.5), py = RP[4 * i + 1] + tx * g * (hw + 0.5);
-            if (px < x0 || px >= x1 || py < y0 || py >= y1 || (!bridge && World.landAt(px, py) === 251)) continue;
-            // une autre voie de la même couche colle à celle-ci (bretelle qui rejoint, chaussées accolées) : pas de glissière entre les deux
-            let blocked = false;
-            for (const id2 of World.query('roads', px - 16, py - 16, px + 16, py + 16)) {
-              const q = World.M.roads[id2]; if (q === r || q.layer !== r.layer || q.flags & 4 || !DRIVABLE(q.rt) || q.rt > 9) continue;
-              if (roadDist(q, px, py) < (q.wd || ROAD_STYLE[q.rt].w) / 2 + 1.2) { blocked = true; break; }
+          // une glissière continue par côté : on garde les points valides, puis on relie les points voisins
+          for (const sd of [0, 1]) {
+            const g = sd ? 1 : -1, P = new Array(n2);
+            for (let i = 0; i < n2; i++) {
+              if (!rail[sd][i]) continue;
+              const tx = RP[4 * i + 2], ty = RP[4 * i + 3], px = RP[4 * i] - ty * g * (hw + 0.5), py = RP[4 * i + 1] + tx * g * (hw + 0.5);
+              if (!bridge && World.landAt(px, py) === 251) continue;
+              // une autre voie de la même couche colle à celle-ci ou débouche ici : pas de glissière en travers
+              let blocked = false;
+              for (const id2 of World.query('roads', px - 16, py - 16, px + 16, py + 16)) {
+                const q = World.M.roads[id2]; if (q === r || q.layer !== r.layer || q.flags & 4 || !DRIVABLE(q.rt) || q.rt > 9) continue;
+                if (roadDist(q, px, py) < (q.wd || ROAD_STYLE[q.rt].w) / 2 + 2.5) { blocked = true; break; }
+              }
+              if (!blocked) P[i] = [px, py, tx, ty];
             }
-            if (blocked) continue;
-            out.push({ kind: 'gr', ly: r.layer, x: px, y: py, a: Math.atan2(ty, tx) + (sd ? 0 : Math.PI), id: 'gr:' + Math.round(px * 4) + ':' + Math.round(py * 4) });
+            for (let i = 0; i + 1 < n2; i++) {
+              const A = P[i], B = P[i + 1]; if (!A || !B) continue;
+              // côté intérieur d'un lacet serré : le décalage se replie sur lui-même, on coupe
+              const ex = B[0] - A[0], ey = B[1] - A[1], el = Math.hypot(ex, ey) || 1;
+              if ((ex * A[2] + ey * A[3]) / el < 0.4 || el > 4.5) continue;
+              const mx = (A[0] + B[0]) / 2, my = (A[1] + B[1]) / 2;
+              if (mx < x0 || mx >= x1 || my < y0 || my >= y1) continue;
+              out.push({ kind: 'gr', ly: r.layer, x: mx, y: my, x1: A[0], y1: A[1], x2: B[0], y2: B[1], a: Math.atan2(ey, ex), end: !P[i + 2] ? 1 : 0, beg: !P[i - 1] ? 1 : 0, id: 'gr:' + Math.round(mx * 4) + ':' + Math.round(my * 4) });
+            }
           }
         }
       }
@@ -2164,6 +2176,12 @@ function renderWorld() {
   // mobilier de rue (zones générées à la demande, dans un budget de temps)
   Furn.t0 = performance.now();
   Furn.query(x0, y0, x1, y1, p => {
+    if (p.kind === 'gr') {
+      const s1x = scrX(p.x1, p.y1), s1y = scrY(p.x1, p.y1), s2x = scrX(p.x2, p.y2), s2y = scrY(p.x2, p.y2);
+      if (Math.max(s1x, s2x) < -4 || Math.min(s1x, s2x) > W + 4 || Math.max(s1y, s2y) < -4 || Math.min(s1y, s2y) > H + 12) return;
+      items.push({ k: Math.max(s1y, s2y), ty: 5, p, s1x, s1y, s2x, s2y });
+      return;
+    }
     const m = furnModel(p), b = m.bake, sx = scrX(p.x, p.y), sy = scrY(p.x, p.y);
     if (sx < -b.ax || sx > W + b.ax || sy < -6 || sy > H + b.ay) return;
     items.push({ k: sy, ty: 3, m, sx, sy, a: p.a });
@@ -2215,6 +2233,7 @@ function renderWorld() {
   for (const it of items) {
     if (it.ty === 0) { const s = it.m.shadow; sg.setTransform(sa, sb, sc, sd, Math.round(it.sx), Math.round(it.sy)); sg.drawImage(s.cv, -s.ox, -s.oy); }
     else if (it.ty === 4) drawStackShadow(sg, it.c.m, it.c.x, it.c.y, it.c.a);
+    else if (it.ty === 5) { const o = 3 * SHX / PPM, p = it.p; sg.setTransform(cam.a, cam.b, cam.c, cam.d, cam.e, cam.f); sg.lineWidth = 0.22; sg.strokeStyle = '#000'; sg.beginPath(); sg.moveTo(p.x1 + o, p.y1 + o); sg.lineTo(p.x2 + o, p.y2 + o); sg.stroke(); }
     else if (it.ty === 3) {
       const S = it.m.shadowR; let i = Math.round(it.a / TAU * S.N) % S.N; if (i < 0) i += S.N;
       sg.setTransform(sa, sb, sc, sd, Math.round(it.sx), Math.round(it.sy)); sg.drawImage(S.list[i], -S.o, -S.o);
@@ -2259,6 +2278,7 @@ function renderWorld() {
     if (it.ty === 0) drawBaked(ctx, it.m, it.sx, it.sy, phi);
     else if (it.ty === 3) drawBaked(ctx, it.m, it.sx, it.sy, it.a + phi);
     else if (it.ty === 4) drawStackLive(ctx, it.c.m, it.sx, it.sy, it.c.a + phi, { outline: true });
+    else if (it.ty === 5) drawRailSeg(it);
     else if (it.ty === 1) {
       const bk = it.m.bk, dl = angDiff(it.m.theta + phi, bk.a), X = Math.round(it.sx), Y = Math.round(it.sy);
       if (Math.abs(dl) < 1e-4) { ctx.drawImage(bk.cv, X - bk.ax, Y - bk.ay); continue; }
@@ -2325,7 +2345,7 @@ function drawLightPass(W, H) {
     const X = (i - 0.5) * cs - cam.e, Y = (j - 0.5) * cs - cam.f, wx = ia * X + ic * Y, wy = ib * X + id * Y;
     const fx = clamp(wx / E.cell, 0, E.gw - 1.001), fy = clamp(wy / E.cell, 0, E.gh - 1.001);
     const sh = sample(E.shade, fx, fy), oc = sample(E.ao, fx, fy);
-    let L = clamp((sh - 1) * 0.8 - clamp(oc, 0, 1) * 0.3, -0.6, 0.45);   // <0 ombre, >0 soleil
+    let L = clamp((sh - 1) * 0.75 - clamp(oc, 0, 1) * 0.28, -0.5, 0.45);   // <0 ombre, >0 soleil
     const o = (j * nx + i) * 4, v = 128 + L * 120;
     d[o] = clamp(v + L * 14, 0, 255); d[o + 1] = clamp(v + L * 4, 0, 255); d[o + 2] = clamp(v - L * 18, 0, 255); d[o + 3] = 255;
   }
@@ -2340,6 +2360,20 @@ function drawLightPass(W, H) {
     g.addColorStop(0, 'rgba(10,12,30,0)'); g.addColorStop(1, 'rgba(10,12,30,0.28)'); _vig = { g, w: W, h: H };
   }
   ctx.fillStyle = _vig.g; ctx.fillRect(0, 0, W, H);
+}
+// tronçon de glissière : lisse continue d'un poteau au suivant (les tronçons voisins partagent leurs bouts)
+function drawRailSeg(it) {
+  const x1 = Math.round(it.s1x), y1 = Math.round(it.s1y), x2 = Math.round(it.s2x), y2 = Math.round(it.s2y), p = it.p;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  // poteaux
+  ctx.fillStyle = 'rgb(22,20,34)'; ctx.fillRect(x1 - 1.5, y1 - 5, 3, 5.5); if (p.end) ctx.fillRect(x2 - 1.5, y2 - 5, 3, 5.5);
+  ctx.fillStyle = '#6b6f78'; ctx.fillRect(x1 - 0.5, y1 - 4, 1, 4); if (p.end) ctx.fillRect(x2 - 0.5, y2 - 4, 1, 4);
+  // lisse : contour sombre, tôle, reflet sur l'arête haute
+  ctx.lineCap = 'butt';
+  ctx.strokeStyle = 'rgb(22,20,34)'; ctx.lineWidth = 4.2; ctx.beginPath(); ctx.moveTo(x1, y1 - 3.5); ctx.lineTo(x2, y2 - 3.5); ctx.stroke();
+  ctx.lineCap = 'butt';
+  ctx.strokeStyle = '#a9aeb7'; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.moveTo(x1, y1 - 3.5); ctx.lineTo(x2, y2 - 3.5); ctx.stroke();
+  ctx.strokeStyle = '#e3e6ec'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x1, y1 - 4.2); ctx.lineTo(x2, y2 - 4.2); ctx.stroke();
 }
 function carDrawOpts(outline) {
   const C = Car;
@@ -2724,8 +2758,8 @@ function collide() {
       let dx = cx - p.x, dy = cy - p.y;
       if (p.kind === 'gr') {   // glissière : segment de 2,6 m
         if (p.ly > (C.layer || 0)) return;   // glissière d'un pont : on passe dessous
-        const ux = Math.cos(p.a), uy = Math.sin(p.a), u = clamp(dx * ux + dy * uy, -1.3, 1.3);
-        dx -= ux * u; dy -= uy * u;
+        const ex = p.x2 - p.x1, ey = p.y2 - p.y1, L2 = ex * ex + ey * ey || 1, u = clamp(((cx - p.x1) * ex + (cy - p.y1) * ey) / L2, 0, 1);
+        dx = cx - p.x1 - ex * u; dy = cy - p.y1 - ey * u;
         const d = Math.hypot(dx, dy);
         if (d < R + 0.15 && d > 1e-3) { const pen = R + 0.15 - d; if (!best || pen > best.pen) best = { pen, nx: dx / d, ny: dy / d }; }
         return;
