@@ -804,7 +804,9 @@ function treeModel(t) {
 function carVox(spec) {
   const L = Math.round(spec.len * PPM), W = Math.round(spec.wid * PPM);
   const B = hexN(spec.color), DK = 0x25252d, TY = 0x16161b, RIM = 0x9a9aa6, GL = 0x27364f, GLF = 0x3b5578, HEAD = 0xfff2b0, TAIL = 0xe0262c, ACC = 0x1d1d24;
-  const hood = 5, roof = 10, cab0 = Math.round(L * 0.2), cab1 = Math.round(L * 0.66), rakeF = 1.5, rakeR = 0.6;
+  // silhouette réglable (circulation) : capot, toit, habitacle, inclinaison des vitres, partie tôlée (utilitaire)
+  const hood = spec.hood ?? 5, roof = spec.roof ?? 10, cab0 = Math.round(L * (spec.cab0 ?? 0.2)), cab1 = Math.round(L * (spec.cab1 ?? 0.66));
+  const rakeF = spec.rakeF ?? 1.5, rakeR = spec.rakeR ?? 0.6, cargoX = spec.cargo ? Math.round(L * spec.cargo) : -1;
   const v = new Vox(L, W, roof + 2);
   // roues
   for (const wx of [Math.round(L * 0.12), Math.round(L * 0.68)]) for (const wy of [0, W - 2])
@@ -824,15 +826,15 @@ function carVox(spec) {
     for (let x = xa; x <= xb; x++) for (let y = 1; y <= W - 2; y++) {
       const ex = x === xa || x === xb, ey = y === 1 || y === W - 2;
       let c = GL;
-      if (z === roof || (ex && ey) || (ey && x === mid)) c = B;
+      if (z === roof || (ex && ey) || (ey && x === mid) || x < cargoX) c = B;
       else if (x >= xb - 1 && !ey) c = GLF;
       v.set(x, y, z, c);
     }
   }
   // aileron et double bande
-  v.box(0, 1, hood + 1, 2, W - 1, hood + 2, B);
+  if (spec.spoiler !== false) v.box(0, 1, hood + 1, 2, W - 1, hood + 2, B);
   const yc = (W - 1) / 2;
-  v.paint((x, y, z, c, top) => top && c === B && Math.abs(y - yc) <= 1.5 && Math.abs(y - yc) >= 0.5 ? ACC : null);
+  if (spec.stripe !== false) v.paint((x, y, z, c, top) => top && c === B && Math.abs(y - yc) <= 1.5 && Math.abs(y - yc) >= 0.5 ? ACC : null);
   const m = v.toModel();
   m.sil = silhouette(m.strip); m.out = silhouette(m.strip, 'rgb(22,20,34)');
   return m;
@@ -999,6 +1001,7 @@ const Furn = {
   },
   init() {
     const M = World.M, map = new Map(), mt = M.meta;
+    this.J = map;   // carrefours par extrémité : sert aussi de graphe à la circulation
     this.old = [(6.1258 - mt.bbox[1]) * mt.kx, (mt.bbox[2] - 45.8990) * mt.ky];   // vieille ville : lanternes
     M.roads.forEach((r, id) => {
       if (r.rt > 9 || r.flags & 4 || r.pts.length < 4) return;
@@ -1188,6 +1191,202 @@ const Furn = {
     if (p.kind !== 'j6') { Car.vx *= 0.94; Car.vy *= 0.94; shake = Math.max(shake, 1.2); }
   },
 };
+
+/* =====================================================================
+ * 9 quinquies. CIRCULATION — voitures qui suivent le réseau routier
+ *   Graphe : les carrefours du mobilier (extrémités de tronçons IGN).
+ *   Chaque voiture roule à droite sur un tronçon, choisit la suite au
+ *   carrefour (plutôt tout droit, plutôt les grands axes, sens uniques
+ *   respectés), ralentit dans les virages, garde ses distances, s'arrête
+ *   aux feux rouges, ralentit aux cédez-le-passage. Elles apparaissent et
+ *   disparaissent hors de l'écran, autour du joueur. Percutée, une voiture
+ *   part en glissade puis reste sur place.
+ * ===================================================================== */
+const TRAFFIC_TYPES = [
+  { n: 'citadine', len: 3.7, wid: 1.7, roof: 10, hood: 4, cab0: 0.18, cab1: 0.62, p: 4 },
+  { n: 'berline', len: 4.6, wid: 1.8, roof: 10, hood: 5, cab0: 0.24, cab1: 0.64, p: 3 },
+  { n: 'break', len: 4.7, wid: 1.8, roof: 10, hood: 5, cab0: 0.1, cab1: 0.64, rakeR: 0.2, p: 2 },
+  { n: 'suv', len: 4.5, wid: 1.9, roof: 12, hood: 6, cab0: 0.12, cab1: 0.66, rakeR: 0.2, p: 2 },
+  { n: 'utilitaire', len: 5.2, wid: 2.0, roof: 15, hood: 6, cab0: 0.04, cab1: 0.84, rakeR: 0, rakeF: 0.6, cargo: 0.62, p: 1, colors: ['#f2f2ee', '#e4e4de', '#c9ccd1'] },
+];
+const TRAFFIC_COLORS = ['#f2f2ee', '#f2f2ee', '#b8bcc2', '#b8bcc2', '#5a5f66', '#1e2126', '#a8262c', '#2b4f8c', '#3d6b47', '#d9cfb8'];
+// vitesse de croisière par type de route (m/s), si la limitation n'est pas connue
+const RT_SPEED = [30, 22, 19, 16.5, 14, 13, 11, 7, 5.5, 4];
+const Traffic = {
+  cars: [], models: [], N: 16, spawnT: 0, cum: new Map(),
+  init() {
+    const rnd = mulberry32(12345);
+    for (const T of TRAFFIC_TYPES) for (let i = 0; i < 4; i++) {
+      const cols = T.colors || TRAFFIC_COLORS, color = cols[Math.floor(rnd() * cols.length)];
+      const m = carVox(Object.assign({}, T, { color, stripe: false, spoiler: false }));
+      m.T = T; for (let k = 0; k < T.p; k++) this.models.push(m);
+    }
+  },
+  clear() { this.cars.length = 0; },
+  // longueurs cumulées d'un tronçon
+  L(id) {
+    let c = this.cum.get(id); if (c) return c;
+    const p = World.M.roads[id].pts; c = new Float32Array(p.length / 2);
+    for (let i = 1; i < c.length; i++) c[i] = c[i - 1] + Math.hypot(p[2 * i] - p[2 * i - 2], p[2 * i + 1] - p[2 * i - 1]);
+    this.cum.set(id, c); if (this.cum.size > 3000) this.cum.delete(this.cum.keys().next().value);
+    return c;
+  },
+  // point et direction (sens des points) à l'abscisse s ; seg : indice de départ conseillé
+  at(id, s, seg) {
+    const p = World.M.roads[id].pts, c = this.L(id), n = c.length;
+    let i = clamp(seg | 0, 0, n - 2);
+    while (i > 0 && c[i] > s) i--;
+    while (i < n - 2 && c[i + 1] < s) i++;
+    const l = c[i + 1] - c[i] || 1, u = clamp((s - c[i]) / l, 0, 1), tx = (p[2 * i + 2] - p[2 * i]) / l, ty = (p[2 * i + 3] - p[2 * i + 1]) / l;
+    return { x: p[2 * i] + (p[2 * i + 2] - p[2 * i]) * u, y: p[2 * i + 1] + (p[2 * i + 3] - p[2 * i + 1]) * u, tx, ty, seg: i };
+  },
+  project(id, x, y) {   // abscisse du point du tronçon le plus proche
+    const p = World.M.roads[id].pts, c = this.L(id); let best = 1e18, bs = 0;
+    for (let i = 0; i + 1 < c.length; i++) {
+      const ax = p[2 * i], ay = p[2 * i + 1], ex = p[2 * i + 2] - ax, ey = p[2 * i + 3] - ay, L2 = ex * ex + ey * ey || 1;
+      const u = clamp(((x - ax) * ex + (y - ay) * ey) / L2, 0, 1), d = (ax + ex * u - x) ** 2 + (ay + ey * u - y) ** 2;
+      if (d < best) { best = d; bs = c[i] + u * Math.sqrt(L2); }
+    }
+    return bs;
+  },
+  ok(r) { return r.rt >= 1 && r.rt <= 8 && r.rt !== 7 && !(r.flags & 4) && r.pts.length >= 4; },
+  node(id, e) { const p = World.M.roads[id].pts, n = p.length; return Furn.J.get(Math.round((e ? p[n - 2] : p[0]) * 2) + ',' + Math.round((e ? p[n - 1] : p[1]) * 2)); },
+  // suite du trajet au carrefour J, en arrivant avec le cap h par le tronçon id
+  pick(J, id, h, rnd) {
+    if (!J) return null;
+    const M = World.M, opts = [];
+    let tot = 0;
+    for (const a of J.arms) {
+      if (a.id === id) continue;
+      const r = M.roads[a.id]; if (!this.ok(r)) continue;
+      if (a.e === 1 && (r.flags & 1)) continue;   // sens interdit
+      const w = (0.15 + Math.max(0, Math.cos(a.a - h))) * (10 - Math.min(9, r.rt)) ** 1.3;
+      opts.push([a, w]); tot += w;
+    }
+    if (!opts.length) return null;
+    let q = rnd * tot; for (const [a, w] of opts) if ((q -= w) <= 0) return a;
+    return opts[opts.length - 1][0];
+  },
+  vmax(r, f) { return (r.maxspeed > 0 ? Math.min(r.maxspeed / 3.6, RT_SPEED[r.rt] * 1.25) : RT_SPEED[r.rt]) * f; },
+  spawn() {
+    const W = V.W, H = V.H, fx = Car.x + Car.vx * 3, fy = Car.y + Car.vy * 3;
+    for (let tries = 0; tries < 6; tries++) {
+      const ang = Math.random() * TAU, dist = 70 + Math.random() * 170, x = fx + Math.cos(ang) * dist, y = fy + Math.sin(ang) * dist;
+      const nr = nearestRoad(x, y, 60, 8); if (!nr || !this.ok(nr.r)) continue;
+      const sx = scrX(nr.x, nr.y), sy = scrY(nr.x, nr.y);
+      if (sx > -40 && sx < W + 40 && sy > -70 && sy < H + 70) continue;   // jamais sous les yeux du joueur
+      if (this.cars.some(c => Math.hypot(c.x - nr.x, c.y - nr.y) < 18)) continue;
+      const id = World.M.roads.indexOf(nr.r), r = nr.r, d = (r.flags & 1) || Math.random() < 0.5 ? 1 : -1, f = 0.85 + Math.random() * 0.25;
+      const m = this.models[Math.floor(Math.random() * this.models.length)], s = this.project(id, nr.x, nr.y);
+      const c = { id, d, s, seg: 0, v: this.vmax(r, f) * 0.8, f, m, len: m.T.len, wid: m.T.wid, x: nr.x, y: nr.y, a: 0, next: null, hit: false, vx: 0, vy: 0, w: 0, t: 0, rnd: Math.random() };
+      this.place(c, true); this.cars.push(c);
+      return;
+    }
+  },
+  // position et cap à partir de (id, s, d) : décalage vers la droite (on roule à droite)
+  place(c, snap) {
+    const r = World.M.roads[c.id], q = this.at(c.id, c.s, c.seg), tx = q.tx * c.d, ty = q.ty * c.d;
+    c.seg = q.seg;
+    const off = (r.flags & 1) ? 0 : clamp(Furn.hw(r) * 0.48, 1.1, 2.6), x = q.x - ty * off, y = q.y + tx * off, a = Math.atan2(ty, tx);
+    if (snap) { c.x = x; c.y = y; c.a = a; return; }
+    c.x = x; c.y = y; c.a += angDiff(a, c.a) * 0.35;
+  },
+  update(dt) {
+    const M = World.M, cars = this.cars;
+    if ((this.spawnT -= dt) < 0 && cars.length < this.N) { this.spawnT = 0.25; this.spawn(); }
+    for (let i = cars.length - 1; i >= 0; i--) {
+      const c = cars[i], dp = Math.hypot(c.x - Car.x, c.y - Car.y);
+      const sx = scrX(c.x, c.y), sy = scrY(c.x, c.y), off = sx < -60 || sx > V.W + 60 || sy < -90 || sy > V.H + 90;
+      if (off && (dp > 320 || (c.hit && (c.t += dt) > 25))) { cars.splice(i, 1); continue; }
+      if (c.hit) {   // glissade après un choc
+        const k = Math.exp(-1.6 * dt);
+        c.x += c.vx * dt; c.y += c.vy * dt; c.vx *= k; c.vy *= k; c.a += c.w * dt; c.w *= Math.exp(-2.5 * dt);
+        continue;
+      }
+      const r = M.roads[c.id], Lr = this.L(c.id), L = Lr[Lr.length - 1], distE = c.d > 0 ? L - c.s : c.s;
+      let vt = this.vmax(r, c.f);
+      // virage à venir sur 15 m
+      const q0 = this.at(c.id, c.s, c.seg), q1 = this.at(c.id, clamp(c.s + 15 * c.d, 0, L), c.seg), dth = Math.abs(angDiff(Math.atan2(q1.ty, q1.tx), Math.atan2(q0.ty, q0.tx)));
+      if (dth > 0.05) vt = Math.min(vt, Math.sqrt(3.2 * 15 / dth));
+      // carrefour à venir : choix de la suite, feux, priorités
+      const J = this.node(c.id, c.d > 0 ? 1 : 0);
+      if (J && J.arms.length >= 3 && distE < 40) {
+        const h = c.a;
+        if (!c.next) c.next = this.pick(J, c.id, h, c.rnd) || 'dead';
+        const sb = 3 + Math.max(...J.arms.map(b => b.hw));
+        if (c.next !== 'dead') { const turn = Math.abs(angDiff(c.next.a, h)); if (turn > 0.5) vt = Math.min(vt, Math.max(4.5, Math.sqrt(2.5 * 2 * (distE + 4)) + (turn < 1 ? 4 : 0))); }
+        const mine = J.arms.find(b => b.id === c.id && b.e === (c.d > 0 ? 1 : 0));
+        if (mine) {
+          let stop = false;
+          if (J.kind === 'tl') {
+            if (J.urb === undefined) J.urb = Furn.urban(J.x, J.y);
+            if (J.urb) {
+              const a0 = J.arms.find(b => b.rt <= 3) || J.arms[0], st = tlState({ g: Math.abs(Math.cos(mine.a - a0.a)) > 0.7 ? 0 : 1, ph: J.ph });
+              const free = distE - sb;
+              if (st === 'r' && free > -1) stop = true;
+              if (st === 'a' && free > c.v * c.v / 8) stop = true;   // à l'orange, on s'arrête si on peut
+            }
+          } else if ((J.kind === 'rb' && !mine.rb) || (J.kind === 'pri' && mine.rt >= 4 && mine.rt - Math.min(...J.arms.filter(b => b !== mine).map(b => b.rt)) >= 2))
+            vt = Math.min(vt, Math.max(3.5, Math.sqrt(2 * 3 * Math.max(0, distE - sb))));
+          if (stop) vt = Math.min(vt, Math.sqrt(2 * 3 * Math.max(0, distE - sb - 0.5)));
+        }
+      }
+      // distance de sécurité : voitures et joueur devant, dans la voie
+      const ux = Math.cos(c.a), uy = Math.sin(c.a);
+      const ahead = (ox, oy, ol) => {
+        const dx = ox - c.x, dy = oy - c.y, along = dx * ux + dy * uy, lat = -dx * uy + dy * ux;
+        if (along > 0 && along < 35 && Math.abs(lat) < 1.9) vt = Math.min(vt, Math.max(0, (along - (c.len + ol) / 2 - 2.5) * 0.9));
+      };
+      for (const o of cars) if (o !== c) ahead(o.x, o.y, o.len);
+      ahead(Car.x, Car.y, Car.spec.len);
+      // accélération / freinage
+      c.v = vt > c.v ? Math.min(vt, c.v + 2.6 * dt) : Math.max(vt, c.v - 7 * dt);
+      // avance, passage au tronçon suivant
+      let s = c.s + c.v * dt * c.d;
+      if (s > L || s < 0) {
+        const over = s > L ? s - L : -s, nx = c.next && c.next !== 'dead' ? c.next : this.pick(J, c.id, c.a, Math.random());
+        c.next = null; c.rnd = Math.random();
+        if (!nx) { if (r.flags & 1) { cars.splice(i, 1); continue; } c.d = -c.d; s = s > L ? L : 0; }   // cul-de-sac : demi-tour
+        else { c.id = nx.id; c.seg = 0; const L2 = this.L(nx.id); if (nx.e === 0) { c.d = 1; s = Math.min(over, L2[L2.length - 1]); } else { c.d = -1; c.seg = L2.length; s = Math.max(0, L2[L2.length - 1] - over); } }
+      }
+      c.s = s; this.place(c);
+    }
+  },
+  // choc avec la voiture du joueur (deux cercles de chaque côté)
+  collide() {
+    const C = Car, ca = Math.cos(C.a), sa = Math.sin(C.a), R = C.spec.wid * 0.5, off = C.spec.len * 0.27;
+    for (const c of this.cars) {
+      if (Math.abs(c.x - C.x) > 8 || Math.abs(c.y - C.y) > 8) continue;
+      const ux = Math.cos(c.a), uy = Math.sin(c.a), r2 = c.wid * 0.5, o2 = c.len * 0.27;
+      let best = null;
+      for (const s1 of [1, -1]) for (const s2 of [1, -1]) {
+        const px = C.x + ca * off * s1, py = C.y + sa * off * s1, qx = c.x + ux * o2 * s2, qy = c.y + uy * o2 * s2;
+        const dx = px - qx, dy = py - qy, d = Math.hypot(dx, dy), pen = R + r2 - d;
+        if (pen > 0 && d > 1e-3 && (!best || pen > best.pen)) best = { pen, nx: dx / d, ny: dy / d };
+      }
+      if (!best) continue;
+      if (!c.hit) { c.vx = ux * c.v; c.vy = uy * c.v; }
+      const { nx, ny, pen } = best, vn = (C.vx - c.vx) * nx + (C.vy - c.vy) * ny;
+      C.x += nx * pen * 0.6; C.y += ny * pen * 0.6; c.x -= nx * pen * 0.4; c.y -= ny * pen * 0.4;
+      if (vn < 0) {
+        const j = -(1.3) * vn / 2;   // masses égales, un peu de rebond
+        C.vx += nx * j; C.vy += ny * j; c.vx -= nx * j; c.vy -= ny * j;
+        if (!c.hit && -vn > 1.5) { c.hit = true; c.t = 0; }
+        if (c.hit) c.w += (Math.random() - 0.5) * Math.min(4, -vn * 0.25);
+        if (-vn > 5) { C.hit = Math.min(0.4, -vn / 40); shake = Math.max(shake, Math.min(5, -vn / 5)); burst((C.x + c.x) / 2, (C.y + c.y) / 2, 10, '#d9d2c3', 3); }
+      }
+    }
+  },
+};
+function drawStackShadow(g, m, X, Y, A) {   // ombre d'un modèle empilé, dans le repère monde
+  const ca = Math.cos(A), sa = Math.sin(A);
+  const a = (cam.a * ca + cam.c * sa) / PPM, b = (cam.b * ca + cam.d * sa) / PPM, c = (-cam.a * sa + cam.c * ca) / PPM, d = (-cam.b * sa + cam.d * ca) / PPM;
+  for (let k = 0; k < m.n; k += 2) {
+    const x = X + k * SHX / PPM, y = Y + k * SHY / PPM;
+    g.setTransform(a, b, c, d, Math.round(scrX(x, y)), Math.round(scrY(x, y)));
+    g.drawImage(m.sil, k * m.sw, 0, m.sw, m.sh, -m.sw / 2, -m.sh / 2, m.sw, m.sh);
+  }
+}
 
 /* =====================================================================
  * 9 ter. BÂTIMENTS EN VOXELS — générés depuis l'emprise IGN/OSM
@@ -1645,6 +1844,13 @@ function renderWorld() {
     items.push({ k: sy, ty: 3, m, sx, sy, a: p.a });
   }, true);
   frameStats.furn = items.length - frameStats.trees;
+  // circulation
+  for (const c of Traffic.cars) {
+    const sx = scrX(c.x, c.y), sy = scrY(c.x, c.y);
+    if (sx < -40 || sx > W + 40 || sy < -40 || sy > H + 50) continue;
+    items.push({ k: sy + 3, ty: 4, c, sx, sy });
+  }
+  frameStats.furn = items.length - frameStats.trees;
   // bâtiments : modèles générés à la demande (budget de temps par image)
   const tb = performance.now();
   for (const id of World.query('blds', x0, y0, x1, y1)) {
@@ -1674,6 +1880,7 @@ function renderWorld() {
   const sa = cam.a / PPM, sb = cam.b / PPM, sc = cam.c / PPM, sd = cam.d / PPM;
   for (const it of items) {
     if (it.ty === 0) { const s = it.m.shadow; sg.setTransform(sa, sb, sc, sd, Math.round(it.sx), Math.round(it.sy)); sg.drawImage(s.cv, -s.ox, -s.oy); }
+    else if (it.ty === 4) drawStackShadow(sg, it.c.m, it.c.x, it.c.y, it.c.a);
     else if (it.ty === 3) {
       const S = it.m.shadowR; let i = Math.round(it.a / TAU * S.N) % S.N; if (i < 0) i += S.N;
       sg.setTransform(sa, sb, sc, sd, Math.round(it.sx), Math.round(it.sy)); sg.drawImage(S.list[i], -S.o, -S.o);
@@ -1701,6 +1908,7 @@ function renderWorld() {
   for (const it of items) {
     if (it.ty === 0) drawBaked(ctx, it.m, it.sx, it.sy, phi);
     else if (it.ty === 3) drawBaked(ctx, it.m, it.sx, it.sy, it.a + phi);
+    else if (it.ty === 4) drawStackLive(ctx, it.c.m, it.sx, it.sy, it.c.a + phi, { outline: true });
     else if (it.ty === 1) {
       const bk = it.m.bk, dl = angDiff(it.m.theta + phi, bk.a), X = Math.round(it.sx), Y = Math.round(it.sy);
       if (Math.abs(dl) < 1e-4) { ctx.drawImage(bk.cv, X - bk.ax, Y - bk.ay); continue; }
@@ -2225,7 +2433,7 @@ function currentRoadName() {
 let places = [];
 function teleport(i) {
   const p = places[i]; if (!p) return;
-  if (mode === 'drive') { Car.x = p.x; Car.y = p.y; respawn(true); updateDriveCam(0, true); return; }
+  if (mode === 'drive') { Car.x = p.x; Car.y = p.y; respawn(true); updateDriveCam(0, true); Traffic.clear(); return; }
   if (mode === 'free') { cam.x = p.x; cam.y = p.y; return; }
   Cam.x = p.x; Cam.y = p.y; Cam.zoom = 1;
 }
@@ -2261,7 +2469,7 @@ let fps = 60, last = performance.now(), saveT = 0;
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000); last = now; time += dt;
   fps = lerp(fps, 1 / Math.max(dt, 1e-3), 0.05);
-  if (mode === 'drive') { updateDrive(dt); checkTownSigns(dt); } else if (mode === 'free') updateFree(dt); else updateMap(dt);
+  if (mode === 'drive') { updateDrive(dt); Traffic.update(dt); Traffic.collide(); checkTownSigns(dt); } else if (mode === 'free') updateFree(dt); else updateMap(dt);
   if (mode === 'map') renderMap(); else renderWorld();
   if (flash > 0) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = `rgba(255,255,255,${clamp(flash, 0, 0.6)})`; ctx.fillRect(0, 0, V.W, V.H); }
   drawLabels();
@@ -2303,7 +2511,7 @@ function frame(now) {
     World.init(M); initTrees(); initSurfaces();
     progress(0.9, 'Modèles en voxels…');
     await new Promise(r => setTimeout(r, 0));
-    buildTreeModels(); buildFurnModels(); Furn.init(); carModel = carVox(CAR_SPEC);
+    buildTreeModels(); buildFurnModels(); Furn.init(); carModel = carVox(CAR_SPEC); Traffic.init();
     V.zi = (Store.get('view', {}) || {}).zi || 0;
     resize(); addEventListener('resize', resize);
     buildHud(); buildTunePanel();
