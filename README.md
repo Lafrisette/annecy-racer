@@ -18,10 +18,12 @@ Jeu de course arcade en monde ouvert sur la vraie carte d'Annecy, du lac et des 
 | Espace | frein à main (dérive) |
 | Maj | boost (se recharge, plus vite en dérive) |
 | R | revenir sur la route |
-| C | caméra qui suit la voiture |
+| C | caméra serrée (colle à l'arrière de la voiture) |
+| Molette / + − / PgUp PgDn | zoom par paliers entiers (net, jusqu'à 3× plus large) |
+| M | carte (vue d'ensemble nord en haut) |
 | 1–9 | aller à un lieu |
 | T | réglages de conduite en direct (sauvegardés) |
-| V | vue libre (ZQSD, molette, A/E pour tourner) |
+| V | vue libre (ZQSD, molette, A/E pour tourner, R nord en haut) |
 
 Manette : gâchettes = gaz/frein, stick gauche = direction, X/RB = frein à main, B/LB = boost.
 

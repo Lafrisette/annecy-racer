@@ -15,6 +15,7 @@ Commandes :
   node tools\inject.js                               produit dist\annecy-racer.html
 
 Conduite : Z accélérer, S freiner/reculer, Q D tourner, Espace frein à main, Maj boost,
-  R revenir sur la route, C caméra qui suit la voiture, V vue libre.
+  R revenir sur la route, C caméra serrée, molette ou + − zoom par paliers,
+  M carte, T réglages de conduite, V vue libre.
 Vue libre (V) : ZQSD / flèches, molette ou + −, A/E pour tourner,
 R nord en haut, 1–9 lieux, L noms, H masquer le HUD, F debug.
