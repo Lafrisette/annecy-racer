@@ -853,6 +853,263 @@ function drawStackLive(g, m, sx, sy, ang, o = {}) {
 }
 
 /* =====================================================================
+ * 9 quater. MOBILIER DE RUE — lampadaires, feux, panneaux, balises
+ *   Les données OSM du mobilier ne sont pas disponibles : tout est placé de
+ *   façon déterministe à partir du réseau routier IGN (même endroit à chaque
+ *   partie). Lampadaires le long des rues en ville, lanternes en vieille
+ *   ville, feux aux carrefours de grands axes, cédez-le-passage aux entrées
+ *   de giratoire, stop / cédez-le-passage quand une petite rue débouche sur
+ *   un axe, balises de virage J4 et panneau A1 dans les lacets, balises J6
+ *   le long des routes de campagne.
+ * ===================================================================== */
+const FURN = {};                                   // modèles cuits, par nom
+const FURN_SOLID = { lamp: 1, lan: 1, tl: 1 };     // les autres se renversent
+const FC = { R: 0xc8202a, W: 0xf0f0ea, K: 0x22242a, B: 0x1f4f9e, G: 0x8d9196 };
+// panneau dans le plan (y, z), face avant tournée vers +x ; rows[0] = rangée du haut,
+// lue telle que la voit quelqu'un placé devant le panneau
+function vPlate(v, xb, cy, z0, rows) {
+  const H = rows.length, Wd = rows[0].length, y0 = Math.round(cy - Wd / 2);
+  for (let r = 0; r < H; r++) for (let c = 0; c < Wd; c++) {
+    const ch = rows[r][c]; if (ch === '.') continue;
+    const y = y0 + (Wd - 1 - c), z = z0 + H - 1 - r;
+    v.set(xb - 1, y, z, FC.G); v.set(xb, y, z, FC.G); v.set(xb + 1, y, z, FC[ch], ch === 'W' ? 2 : 1);   // dos gris sur 2 voxels : de dos on ne voit pas la face   // blanc rétroréfléchissant : pas d'ombrage
+  }
+}
+function chevRows(right) {   // trois chevrons « > » blancs sur fond bleu (pointe vers le virage)
+  const rows = [];
+  for (let r = 0; r < 6; r++) {
+    const off = r < 3 ? r : 5 - r, row = Array(12).fill('B');
+    for (const b of [1, 5, 9]) { row[b + off - 1 < 0 ? 0 : b + off - 1] = 'W'; row[Math.min(11, b + off)] = 'W'; }
+    if (!right) row.reverse();
+    rows.push(row.join(''));
+  }
+  return rows;
+}
+function vLamp() {   // lampadaire moderne : mât, crosse vers la chaussée (+x), tête LED
+  const v = new Vox(24, 6, 26), P = 0x4a5058, D = 0x353a40;
+  v.box(10, 1, 0, 14, 5, 2, D);
+  v.box(11, 2, 0, 13, 4, 24, P);
+  v.box(13, 2, 22, 19, 4, 23, P);
+  v.box(18, 1, 21, 24, 5, 23, D);
+  v.box(19, 2, 21, 23, 4, 22, 0xfff0b8, 2);
+  return v;
+}
+function vLantern() {   // lanterne de vieille ville
+  const v = new Vox(8, 8, 18), P = 0x1f2a24;
+  v.box(2, 2, 0, 6, 6, 2, P);
+  v.box(3, 3, 0, 5, 5, 12, P);
+  v.box(2, 2, 12, 6, 6, 16, 0xffe6a0, 2);
+  for (const [x, y] of [[2, 2], [5, 2], [2, 5], [5, 5]]) v.box(x, y, 12, x + 1, y + 1, 16, P);
+  v.box(1, 1, 16, 7, 7, 17, P);
+  v.box(3, 3, 17, 5, 5, 18, P);
+  return v;
+}
+function vLight(state) {   // feu tricolore, face vers +x
+  const v = new Vox(9, 7, 22), K = 0x16181c;
+  v.box(3, 3, 0, 5, 5, 12, 0x50565e);
+  v.box(4, 1, 9, 7, 6, 22, K);
+  const L = [[18, 'r', 0x4a1a1a, 0xff3b2f], [14, 'a', 0x4a3c14, 0xffb52a], [10, 'g', 0x163f22, 0x3dff7a]];
+  for (const [z, s, off, on] of L) { v.box(6, 2, z, 7, 5, z + 3, state === s ? on : off, state === s ? 2 : 1); v.box(7, 2, z + 3, 8, 5, z + 4, K); }   // lampe + visière
+  return v;
+}
+function vSign(rows) {   // panneau sur poteau
+  const v = new Vox(13, 13, 6 + rows.length + 1);
+  v.box(6, 6, 0, 7, 7, 6, 0x9aa0a6);
+  vPlate(v, 6, 6.5, 6, rows);
+  return v;
+}
+function vChevron(right) {   // balise J4 multichevrons, sur deux pieds
+  const v = new Vox(14, 14, 9);
+  for (const y of [3, 10]) v.box(6, y, 0, 7, y + 1, 3, 0x9aa0a6);
+  vPlate(v, 6, 7, 3, chevRows(right));
+  return v;
+}
+function vJ6() {   // balise de bord de route
+  const v = new Vox(3, 3, 6);
+  v.box(1, 1, 0, 2, 2, 6, 0xeeeeea); v.box(1, 1, 3, 2, 2, 4, 0x1c1c20);
+  return v;
+}
+// ombre portée pré-tournée sur N orientations (repère monde : le soleil ne tourne pas)
+function bakeShadowRot(m, N) {
+  const sil = silhouette(m.strip), { sw, sh, n } = m;
+  const ext = Math.ceil(n * Math.max(SHX, SHY)) + 2, R = Math.ceil(Math.hypot(sw, sh) / 2) + 1, D = 2 * R + ext, list = [];
+  for (let i = 0; i < N; i++) {
+    const a = i / N * TAU, c = Math.cos(a), s = Math.sin(a), cv = mkCanvas(D, D), g = cv.getContext('2d');
+    g.imageSmoothingEnabled = false;
+    for (let k = 0; k < n; k++) { g.setTransform(c, s, -s, c, R + k * SHX, R + k * SHY); g.drawImage(sil, k * sw, 0, sw, sh, -sw / 2, -sh / 2, sw, sh); }
+    list.push(cv);
+  }
+  m.shadowR = { list, o: R, N };
+  return m;
+}
+function buildFurnModels() {
+  const mk = v => bakeShadowRot(bakeModel(v.toModel(), 32), 32);
+  FURN.lamp = mk(vLamp()); FURN.lan = mk(vLantern());
+  FURN.tl_r = mk(vLight('r')); FURN.tl_a = mk(vLight('a')); FURN.tl_g = mk(vLight('g'));
+  FURN.stop = mk(vSign(['...WWWWW...', '..WRRRRRW..', '.WRRRRRRRW.', 'WRWWRWRWWRW', 'WRWRRWRWWRW', 'WRWWRWRWRRW', '.WRRRRRRRW.', '..WRRRRRW..', '...WWWWW...']));
+  FURN.yield = mk(vSign(['RRRRRRRRR', 'RWWWWWWWR', '.RWWWWWR.', '.RWWWWWR.', '..RWWWR..', '..RWWWR..', '...RWR...', '....R....']));
+  FURN.a1 = mk(vSign(['....R....', '...RWR...', '...RKR...', '..RWKWR..', '..RWKWR..', '.RWWWWWR.', '.RWWKWWR.', 'RRRRRRRRR']));
+  FURN.j4r = mk(vChevron(true)); FURN.j4l = mk(vChevron(false));
+  FURN.j6 = mk(vJ6());
+}
+// état d'un feu : deux groupes d'axes qui alternent, avec un court rouge intégral
+function tlState(p) {
+  const c = ((time + p.ph) % 26 + (p.g ? 13 : 0)) % 26;
+  return c < 10 ? 'g' : c < 12.5 ? 'a' : 'r';
+}
+function furnModel(p) { return p.kind === 'tl' ? FURN['tl_' + tlState(p)] : FURN[p.kind]; }
+
+const Furn = {
+  cells: new Map(), knocked: new Set(), jIdx: new Map(),
+  hw(r) { const st = ROAD_STYLE[r.rt], w = r.width > 0 ? clamp(r.width + 1, st.w * 0.6, st.w * 1.6) : st.w; return w / 2; },
+  // direction (angle) en quittant le carrefour par l'extrémité e de la route, lissée sur ~10 m
+  away(p, e) {
+    const n = p.length / 2, x = e ? p[2 * n - 2] : p[0], y = e ? p[2 * n - 1] : p[1];
+    let qx = x, qy = y;
+    for (let k = 1; k < n; k++) { const i = e ? n - 1 - k : k; qx = p[2 * i]; qy = p[2 * i + 1]; if (Math.hypot(qx - x, qy - y) > 10) break; }
+    return Math.atan2(qy - y, qx - x);
+  },
+  init() {
+    const M = World.M, map = new Map(), mt = M.meta;
+    this.old = [(6.1258 - mt.bbox[1]) * mt.kx, (mt.bbox[2] - 45.8990) * mt.ky];   // vieille ville : lanternes
+    M.roads.forEach((r, id) => {
+      if (r.rt > 9 || r.flags & 4 || r.pts.length < 4) return;
+      const p = r.pts, n = p.length;
+      for (const e of [0, 1]) {
+        const x = e ? p[n - 2] : p[0], y = e ? p[n - 1] : p[1], key = Math.round(x * 2) + ',' + Math.round(y * 2);
+        let J = map.get(key); if (!J) map.set(key, J = { x, y, arms: [] });
+        J.arms.push({ id, e, a: this.away(p, e), rt: r.rt, rb: !!(r.flags & 16), inc: !(r.flags & 1) || e === 1, hw: this.hw(r) });
+      }
+    });
+    // classement ; un seul carrefour à feux par zone de 30 m (voies séparées, bretelles)
+    const lit = new Map(), IC = World.IC;
+    for (const J of map.values()) {
+      const A = J.arms; if (A.length < 3) continue;
+      const rbs = A.filter(a => a.rb).length, majors = A.filter(a => a.rt <= 3).length;
+      if (rbs && rbs < A.length) J.kind = 'rb';
+      else if (!rbs && majors >= 2) {
+        const gk = Math.floor(J.x / 30) + ',' + Math.floor(J.y / 30); let near = false;
+        for (let dj = -1; dj <= 1 && !near; dj++) for (let di = -1; di <= 1 && !near; di++) {
+          const L = lit.get((Math.floor(J.x / 30) + di) + ',' + (Math.floor(J.y / 30) + dj));
+          if (L) for (const K of L) if (Math.hypot(K.x - J.x, K.y - J.y) < 30) { near = true; break; }
+        }
+        if (near) continue;
+        J.kind = 'tl'; J.ph = hash2(Math.round(J.x), Math.round(J.y)) * 26;
+        if (!lit.has(gk)) lit.set(gk, []); lit.get(gk).push(J);
+      } else J.kind = 'pri';
+      const ck = Math.floor(J.x / IC) + ',' + Math.floor(J.y / IC);
+      if (!this.jIdx.has(ck)) this.jIdx.set(ck, []); this.jIdx.get(ck).push(J);
+    }
+  },
+  urban(x, y) {
+    const L = World.LAND; let n = 0;
+    for (const [ox, oy] of [[0, 0], [14, 0], [-14, 0], [0, 14], [0, -14]]) {
+      const c = World.landAt(x + ox, y + oy); if (c === 251 || c === L.urban || c === L.industrial || c === L.parking) n++;
+    }
+    return n >= 2;
+  },
+  // points espacés de `step` le long d'une polyligne : fn(x, y, tx, ty, s, longueur, k)
+  walk(p, step, off, fn) {
+    let L = 0; for (let i = 0; i + 3 < p.length; i += 2) L += Math.hypot(p[i + 2] - p[i], p[i + 3] - p[i + 1]);
+    let s0 = 0, k = 0, s = off;
+    for (let i = 0; i + 3 < p.length; i += 2) {
+      const ex = p[i + 2] - p[i], ey = p[i + 3] - p[i + 1], l = Math.hypot(ex, ey); if (!l) continue;
+      while (s <= s0 + l) { const u = (s - s0) / l; fn(p[i] + ex * u, p[i + 1] + ey * u, ex / l, ey / l, s, L, k++); s += step; }
+      s0 += l;
+    }
+  },
+  gen(ci, cj) {
+    const M = World.M, IC = World.IC, x0 = ci * IC, y0 = cj * IC, x1 = x0 + IC, y1 = y0 + IC, out = [], WAT = World.LAND.water;
+    // pose sur le bas-côté : on s'écarte un peu plus si le point tombe encore sur la chaussée
+    const add = (kind, x, y, nx, ny, d, a, extra) => {
+      // en vieille ville les façades bordent la rue : la lanterne se serre au bord de la chaussée
+      for (const dd of kind === 'lan' ? [d, d - 0.7, d - 1.3] : [d, d + 1.2]) {
+        const px = x + nx * dd, py = y + ny * dd;
+        if (px < x0 || px >= x1 || py < y0 || py >= y1) return;
+        const c = World.landAt(px, py); if (c === WAT) return; if (c === 251) { if (kind === 'lan') continue; return; } if (c >= 250 && kind !== 'lan') continue;
+        out.push(Object.assign({ kind, x: px, y: py, a, id: kind + ':' + Math.round(px * 4) + ':' + Math.round(py * 4) }, extra));
+        return;
+      }
+    };
+    for (const id of World.query('roads', x0 - 4, y0 - 4, x1 + 4, y1 + 4)) {
+      const r = M.roads[id]; if (r.flags & 4 || r.rt < 1 || r.rt > 9 || r.rt === 7) continue;
+      const p = r.pts, hw = this.hw(r), hr = hash2(id, 31);
+      if (!(r.bb[2] >= x0 - 60 && r.bb[0] <= x1 + 60 && r.bb[3] >= y0 - 60 && r.bb[1] <= y1 + 60)) continue;
+      // --- éclairage en ville ---
+      const old = (r.flags & 32) || r.rt >= 8 || (this.old && Math.hypot((r.bb[0] + r.bb[2]) / 2 - this.old[0], (r.bb[1] + r.bb[3]) / 2 - this.old[1]) < 320), sp = old ? 16 : r.rt <= 3 ? 26 : 30, both = hw >= 4.5, side0 = hr < 0.5 ? 1 : -1;
+      this.walk(p, sp, sp * (0.3 + hr * 0.4), (x, y, tx, ty, s, L, k) => {
+        if (s < 7 || L - s < 7 || x < x0 - 12 || x >= x1 + 12 || y < y0 - 12 || y >= y1 + 12) return;
+        if (!this.urban(x, y)) return;
+        const sd = both ? (k & 1 ? 1 : -1) : side0, nx = -ty * sd, ny = tx * sd;
+        add(old ? 'lan' : 'lamp', x, y, nx, ny, hw + 1.1, Math.atan2(-ny, -nx));
+      });
+      // --- routes de campagne : balises J6, virages ---
+      if (r.rt < 2 || r.rt > 6 || (r.flags & 8)) continue;
+      const S = [], X = [], Y = [], Hd = [];
+      this.walk(p, 4, 0, (x, y, tx, ty, s) => { S.push(s); X.push(x); Y.push(y); Hd.push(Math.atan2(ty, tx)); });
+      const n = S.length; if (n < 3) continue;
+      const near = i => X[i] >= x0 - 80 && X[i] < x1 + 80 && Y[i] >= y0 - 80 && Y[i] < y1 + 80;
+      if (r.rt <= 5) for (let i = 0; i < n; i += 12) {   // tous les ~48 m, des deux côtés
+        if (!near(i) || S[i] < 10 || S[n - 1] - S[i] < 10 || this.urban(X[i], Y[i])) continue;
+        const tx = Math.cos(Hd[i]), ty = Math.sin(Hd[i]);
+        add('j6', X[i], Y[i], -ty, tx, hw + 0.9, Hd[i]); add('j6', X[i], Y[i], ty, -tx, hw + 0.9, Hd[i] + Math.PI);
+      }
+      // virages serrés : changement de cap > 70° sur 28 m
+      const W = 7; let last = -1e9;
+      const turn = i => i + W < n ? angDiff(Hd[i + W], Hd[i]) : 0;
+      for (let i = 0; i + W < n; i++) {
+        const d = turn(i); if (Math.abs(d) < 1.22 || S[i] - last < 45) continue;
+        if (Math.abs(turn(i + 1)) > Math.abs(d) || (i > 0 && Math.abs(turn(i - 1)) > Math.abs(d))) continue;   // maximum local
+        const m = i + (W >> 1); if (!near(m) || this.urban(X[m], Y[m])) continue;
+        last = S[i];
+        const sg = Math.sign(d), tx = Math.cos(Hd[m]), ty = Math.sin(Hd[m]), onx = sg * ty, ony = -sg * tx;   // côté extérieur
+        // balise face à ceux qui arrivent dans le sens du tracé, et face à ceux d'en face
+        add(sg > 0 ? 'j4r' : 'j4l', X[m] - tx * 1.5, Y[m] - ty * 1.5, onx, ony, hw + 1.2, Hd[i] + Math.PI);
+        if (!(r.flags & 1)) add(sg > 0 ? 'j4l' : 'j4r', X[m] + tx * 1.5, Y[m] + ty * 1.5, onx, ony, hw + 1.2, Hd[i + W]);
+        // panneau A1 ~50 m avant, à droite
+        const b = Math.max(0, i - 12), f = Math.min(n - 1, i + W + 12);
+        if (S[i] - S[b] > 30) { const bx = Math.cos(Hd[b]), by = Math.sin(Hd[b]); add('a1', X[b], Y[b], -by, bx, hw + 1.1, Hd[b] + Math.PI); }
+        if (!(r.flags & 1) && S[f] - S[i + W] > 30) { const bx = Math.cos(Hd[f]), by = Math.sin(Hd[f]); add('a1', X[f], Y[f], by, -bx, hw + 1.1, Hd[f]); }
+      }
+    }
+    // --- carrefours ---
+    for (const J of this.jIdx.get(ci + ',' + cj) || []) {
+      const A = J.arms;
+      if (J.kind === 'tl' && !this.urban(J.x, J.y)) continue;
+      const a0 = A.find(a => a.rt <= 3) || A[0];
+      for (const arm of A) {
+        if (!arm.inc) continue;
+        let kind = null, extra;
+        if (J.kind === 'tl') { kind = 'tl'; extra = { g: Math.abs(Math.cos(arm.a - a0.a)) > 0.7 ? 0 : 1, ph: J.ph }; }
+        else if (J.kind === 'rb') { if (!arm.rb) kind = 'yield'; }
+        else if (arm.rt >= 4 && arm.rt - Math.min(...A.filter(b => b !== arm).map(b => b.rt)) >= 2) kind = hash2(arm.id, 5) < 0.25 ? 'stop' : 'yield';
+        if (!kind) continue;
+        const sb = Math.max(...A.filter(b => b !== arm).map(b => b.hw)) + 2.5, dx = Math.cos(arm.a), dy = Math.sin(arm.a);
+        add(kind, J.x + dx * sb, J.y + dy * sb, dy, -dx, arm.hw + 1.1, arm.a, extra);   // à droite de qui arrive
+      }
+    }
+    return out;
+  },
+  t0: 0,   // début de l'image : au-delà de 4 ms, les zones pas encore prêtes attendent l'image suivante
+  cell(ci, cj, soft) {
+    const k = ci + ',' + cj; let c = this.cells.get(k);
+    if (!c) { if (soft && performance.now() - this.t0 > 4) return []; c = this.gen(ci, cj); this.cells.set(k, c); if (this.cells.size > 160) this.cells.delete(this.cells.keys().next().value); }
+    return c;
+  },
+  query(x0, y0, x1, y1, fn, soft) {
+    const IC = World.IC;
+    for (let cj = Math.floor(y0 / IC); cj <= Math.floor(y1 / IC); cj++) for (let ci = Math.floor(x0 / IC); ci <= Math.floor(x1 / IC); ci++)
+      for (const p of this.cell(ci, cj, soft)) if (p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 && !this.knocked.has(p.id)) fn(p);
+  },
+  knock(p) {
+    this.knocked.add(p.id);
+    burst(p.x, p.y, 10, p.kind === 'j6' ? '#eeeeea' : p.kind[0] === 'j' ? '#3a64b8' : '#c8202a', 4);
+    burst(p.x, p.y, 5, '#9aa0a6', 3);
+    if (p.kind !== 'j6') { Car.vx *= 0.94; Car.vy *= 0.94; shake = Math.max(shake, 1.2); }
+  },
+};
+
+/* =====================================================================
  * 9 ter. BÂTIMENTS EN VOXELS — générés depuis l'emprise IGN/OSM
  * ---------------------------------------------------------------------
  *  L'emprise est tramée dans son propre repère (axe du plus long côté),
@@ -1284,7 +1541,7 @@ function drawGroundRot(vb) {
 
 /* --- objets : collecte (grille spatiale), ombres, tri, dessin --- */
 const NOBM = { bytes: 0 }, _items = [];
-let frameStats = { trees: 0, blds: 0, bakes: 0 };
+let frameStats = { trees: 0, furn: 0, blds: 0, bakes: 0 };
 function renderWorld() {
   camMatrix();
   const W = V.W, H = V.H, phi = cam.phi;
@@ -1300,6 +1557,14 @@ function renderWorld() {
     items.push({ k: sy, ty: 0, m, sx, sy });
   }
   frameStats.trees = items.length;
+  // mobilier de rue (zones générées à la demande, dans un budget de temps)
+  Furn.t0 = performance.now();
+  Furn.query(x0, y0, x1, y1, p => {
+    const m = furnModel(p), b = m.bake, sx = scrX(p.x, p.y), sy = scrY(p.x, p.y);
+    if (sx < -b.ax || sx > W + b.ax || sy < -6 || sy > H + b.ay) return;
+    items.push({ k: sy, ty: 3, m, sx, sy, a: p.a });
+  }, true);
+  frameStats.furn = items.length - frameStats.trees;
   // bâtiments : modèles générés à la demande (budget de temps par image)
   const tb = performance.now();
   for (const id of World.query('blds', x0, y0, x1, y1)) {
@@ -1310,7 +1575,7 @@ function renderWorld() {
     if (sx < -R - 2 || sx > W + R + 2 || sy < -R * SQ - 4 || sy > H + R * SQ + m.n + 4) continue;
     items.push({ k: sy, ty: 1, m, sx, sy });
   }
-  frameStats.blds = items.length - frameStats.trees;
+  frameStats.blds = items.length - frameStats.trees - frameStats.furn;
   // la voiture, et le tri fin voiture / bâtiments : un bâtiment passe devant la voiture
   // si son emprise coupe la verticale de l'écran sous elle
   const csx = scrX(Car.x, Car.y), csy = scrY(Car.x, Car.y);
@@ -1329,6 +1594,10 @@ function renderWorld() {
   const sa = cam.a / PPM, sb = cam.b / PPM, sc = cam.c / PPM, sd = cam.d / PPM;
   for (const it of items) {
     if (it.ty === 0) { const s = it.m.shadow; sg.setTransform(sa, sb, sc, sd, Math.round(it.sx), Math.round(it.sy)); sg.drawImage(s.cv, -s.ox, -s.oy); }
+    else if (it.ty === 3) {
+      const S = it.m.shadowR; let i = Math.round(it.a / TAU * S.N) % S.N; if (i < 0) i += S.N;
+      sg.setTransform(sa, sb, sc, sd, Math.round(it.sx), Math.round(it.sy)); sg.drawImage(S.list[i], -S.o, -S.o);
+    }
     else if (it.ty === 1) {
       const m = it.m, p = m.pts, n = p.length, ox = m.hTop * SHX / PPM, oy = m.hTop * SHY / PPM;
       sg.setTransform(cam.a, cam.b, cam.c, cam.d, cam.e, cam.f);
@@ -1351,6 +1620,7 @@ function renderWorld() {
   items.sort((p, q) => p.k - q.k);
   for (const it of items) {
     if (it.ty === 0) drawBaked(ctx, it.m, it.sx, it.sy, phi);
+    else if (it.ty === 3) drawBaked(ctx, it.m, it.sx, it.sy, it.a + phi);
     else if (it.ty === 1) {
       const bk = it.m.bk, dl = angDiff(it.m.theta + phi, bk.a), X = Math.round(it.sx), Y = Math.round(it.sy);
       if (Math.abs(dl) < 1e-4) { ctx.drawImage(bk.cv, X - bk.ax, Y - bk.ay); continue; }
@@ -1718,6 +1988,12 @@ function collide() {
       const tr = t.type === 3 ? 0 : 0.45, dx = cx - t.x, dy = cy - t.y, d = Math.hypot(dx, dy);
       if (d < R + tr && d > 1e-3) { const pen = R + tr - d; if (!best || pen > best.pen) best = { pen, nx: dx / d, ny: dy / d }; }
     }
+    // mobilier : mâts solides, panneaux et balises renversés au passage
+    Furn.query(cx - 3, cy - 3, cx + 3, cy + 3, p => {
+      const dx = cx - p.x, dy = cy - p.y, d = Math.hypot(dx, dy);
+      if (FURN_SOLID[p.kind]) { if (d < R + 0.2 && d > 1e-3) { const pen = R + 0.2 - d; if (!best || pen > best.pen) best = { pen, nx: dx / d, ny: dy / d }; } }
+      else if (d < R + 0.3) Furn.knock(p);
+    });
     if (!best) continue;
     C.x += best.nx * best.pen; C.y += best.ny * best.pen;
     const vn = C.vx * best.nx + C.vy * best.ny;
@@ -1892,7 +2168,7 @@ function frame(now) {
     const alt = World.alt(px, py), lat = World.M.meta.bbox[2] - py / World.M.meta.ky, lon = World.M.meta.bbox[1] + px / World.M.meta.kx;
     const zoomTxt = mode === 'map' ? `échelle 1 px = ${(1 / Cam.zoom).toFixed(0)} m` : `zoom ×${V.k}` + (V.ks.length > 1 ? ` (palier ${V.zi + 1}/${V.ks.length})` : '');
     document.getElementById('info').innerHTML = `<b>ANNECY RACER</b> · ${mode === 'drive' ? 'conduite' : mode === 'free' ? 'vue libre' : 'carte'}<br>${lat.toFixed(4)}°N ${lon.toFixed(4)}°E · ${alt.toFixed(0)} m · ${zoomTxt}` +
-      (debug ? `<br>${fps.toFixed(0)} i/s · ${V.W}×${V.H} px · blocs ${Ground.cache.size} · arbres ${frameStats.trees} · bâtiments ${frameStats.blds} (${BM.map.size} en cache, ${(BM.bytes / 1e6).toFixed(0)} Mo) · cuissons ${frameStats.bakes}` +
+      (debug ? `<br>${fps.toFixed(0)} i/s · ${V.W}×${V.H} px · blocs ${Ground.cache.size} · arbres ${frameStats.trees} · mobilier ${frameStats.furn} · bâtiments ${frameStats.blds} (${BM.map.size} en cache, ${(BM.bytes / 1e6).toFixed(0)} Mo) · cuissons ${frameStats.bakes}` +
         (mode === 'drive' ? ` · vf ${Car.vf.toFixed(1)} vl ${Car.vl.toFixed(1)}${Car.drift ? ' DÉRIVE' : ''}` : '') : '');
     if (mode === 'drive') {
       document.getElementById('spd').textContent = Math.round(Car.speed * 3.6);
@@ -1925,7 +2201,7 @@ function frame(now) {
     World.init(M); initTrees(); initSurfaces();
     progress(0.9, 'Modèles en voxels…');
     await new Promise(r => setTimeout(r, 0));
-    buildTreeModels(); carModel = carVox(CAR_SPEC);
+    buildTreeModels(); buildFurnModels(); Furn.init(); carModel = carVox(CAR_SPEC);
     V.zi = (Store.get('view', {}) || {}).zi || 0;
     resize(); addEventListener('resize', resize);
     buildHud(); buildTunePanel();
