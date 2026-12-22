@@ -481,7 +481,7 @@ function trimLine(p, a, b) {
 }
 function drawRoads(g, S, x0, y0, x1, y1, only) {
   const M = World.M, ids = World.query('roads', x0 - 30, y0 - 30, x1 + 30, y1 + 30), k = 1 / S, z = S;
-  const list = ids.map(id => M.roads[id]).filter(r => !(r.flags & 4) && z >= ROAD_STYLE[r.rt].min && (!only || only(r)));
+  const list = ids.map(id => M.roads[id]).filter(r => (only ? only(r) : !(r.flags & 4)) && z >= ROAD_STYLE[r.rt].min);
   // Bouts de tronçon : arrondis au sol, mais sur un pont (couche > 0) on ne les arrondit que s'ils
   // rejoignent un autre tronçon de la même couche ; sinon le bout rond déborde sur la route d'en dessous.
   const ends = new Map(), ek = (ly, x, y) => ly + ':' + Math.round(x * 2) + ':' + Math.round(y * 2);
@@ -1232,7 +1232,14 @@ const Furn = {
           for (let i = 0; i < n2; i++) for (const sd of [0, 1]) {
             if (!rail[sd][i]) continue;
             const g = sd ? 1 : -1, tx = RP[4 * i + 2], ty = RP[4 * i + 3], px = RP[4 * i] - ty * g * (hw + 0.5), py = RP[4 * i + 1] + tx * g * (hw + 0.5);
-            if (px < x0 || px >= x1 || py < y0 || py >= y1 || World.landAt(px, py) === 251) continue;
+            if (px < x0 || px >= x1 || py < y0 || py >= y1 || (!bridge && World.landAt(px, py) === 251)) continue;
+            // une autre voie de la même couche colle à celle-ci (bretelle qui rejoint, chaussées accolées) : pas de glissière entre les deux
+            let blocked = false;
+            for (const id2 of World.query('roads', px - 16, py - 16, px + 16, py + 16)) {
+              const q = World.M.roads[id2]; if (q === r || q.layer !== r.layer || q.flags & 4 || !DRIVABLE(q.rt) || q.rt > 9) continue;
+              if (roadDist(q, px, py) < (q.wd || ROAD_STYLE[q.rt].w) / 2 + 1.2) { blocked = true; break; }
+            }
+            if (blocked) continue;
             out.push({ kind: 'gr', ly: r.layer, x: px, y: py, a: Math.atan2(ty, tx) + (sd ? 0 : Math.PI), id: 'gr:' + Math.round(px * 4) + ':' + Math.round(py * 4) });
           }
         }
@@ -1486,7 +1493,7 @@ const Traffic = {
     const C = Car, ca = Math.cos(C.a), sa = Math.sin(C.a), R = C.spec.wid * 0.5, off = C.spec.len * 0.27;
     for (const c of this.cars) {
       if (Math.abs(c.x - C.x) > 8 || Math.abs(c.y - C.y) > 8) continue;
-      if (World.M.roads[c.id].layer !== (C.layer || 0) && !c.hit) continue;   // l'un passe sur le pont, l'autre dessous
+      if (rLayer(World.M.roads[c.id]) !== (C.layer || 0)) continue;   // l'un passe sur le pont, l'autre dessous
       const ux = Math.cos(c.a), uy = Math.sin(c.a), r2 = c.wid * 0.5, o2 = c.len * 0.27;
       let best = null;
       for (const s1 of [1, -1]) for (const s2 of [1, -1]) {
@@ -2036,7 +2043,7 @@ function renderWorld() {
     for (const it of under) { if (it.ty === 4) drawStackLive(ctx, it.c.m, it.sx, it.sy, it.c.a + phi, { outline: true }); else drawCarItem(it, 1); it.done = true; }
     const ml = Math.min(...under.map(it => it.ly));
     ctx.setTransform(cam.a, cam.b, cam.c, cam.d, cam.e, cam.f);
-    drawRoads(ctx, 2, x0, y0, x1, y1, r => r.layer > ml);
+    drawRoads(ctx, 2, x0, y0, x1, y1, r => r.layer > ml && !(r.flags & 4));
     ctx.setTransform(1, 0, 0, 1, 0, 0);
   }
   // bâtiments à recuire : les plus décalés d'abord, dans un budget de temps
@@ -2066,6 +2073,24 @@ function renderWorld() {
   drawParts();
   // la voiture reste visible en transparence derrière ce qui la cache
   ctx.globalAlpha = 0.3; drawCarItem({ sx: csx, sy: csy }, 0); ctx.globalAlpha = 1;
+  // niveau −1 : la surface s'efface dans le noir, il ne reste que le tunnel éclairé
+  const ugT = Car.layer < 0 && mode === 'drive' ? 1 : 0;
+  Car.ug = (Car.ug || 0) + (ugT - (Car.ug || 0)) * Math.min(1, (frameDt || 0.016) * 5);
+  if (Car.ug > 0.01) {
+    const u = Car.ug;
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = 'rgba(8,9,14,' + (0.93 * u).toFixed(3) + ')'; ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = u; ctx.setTransform(cam.a, cam.b, cam.c, cam.d, cam.e, cam.f);
+    const T = World.query('roads', x0 - 30, y0 - 30, x1 + 30, y1 + 30).map(id => World.M.roads[id]).filter(r => r.flags & 4 && DRIVABLE(r.rt));
+    ctx.lineCap = ctx.lineJoin = 'round';
+    for (const [dw, col] of [[4, '#5b5a58'], [2.6, '#2c2c30']]) { ctx.strokeStyle = col; for (const r of T) { ctx.lineWidth = roadHW(r) * 2 + dw; ctx.beginPath(); tracePath(ctx, r.pts, false); ctx.stroke(); } }
+    drawRoads(ctx, 2, x0, y0, x1, y1, r => r.flags & 4 && DRIVABLE(r.rt));
+    // éclairage : flaques de lumière chaude tous les 8 m
+    ctx.strokeStyle = 'rgba(255,205,130,0.1)'; ctx.setLineDash([2, 6]); ctx.lineCap = 'butt';
+    for (const r of T) { ctx.lineWidth = roadHW(r) * 2 + 1; ctx.beginPath(); tracePath(ctx, r.pts, false); ctx.stroke(); }
+    ctx.setLineDash([]); ctx.lineCap = 'round';
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    drawCarItem({ sx: csx, sy: csy }, 1); ctx.globalAlpha = 1;
+  }
 }
 function carDrawOpts(outline) {
   const C = Car;
@@ -2341,7 +2366,7 @@ function driveInput() {
 function carStep(dt, inp) {
   const C = Car, P = C.spec, ca = Math.cos(C.a), sa = Math.sin(C.a);
   let vf = C.vx * ca + C.vy * sa, vl = -C.vx * sa + C.vy * ca;
-  const S = C.surf = surfaceAt(C.x, C.y);
+  const S = C.surf = C.layer < 0 ? SURF.asphalt : surfaceAt(C.x, C.y);
   // direction : suit l'entrée, se recentre toute seule
   const target = inp.st;
   C.steer += clamp(target - C.steer, -(target ? 4.5 : 7) * dt, (target ? 4.5 : 7) * dt);
@@ -2399,7 +2424,19 @@ function collide() {
   for (const side of [1, -1]) {
     let cx = C.x + ca * off * side, cy = C.y + sa * off * side;
     let best = null;
-    for (const id of World.query('blds', cx - 4, cy - 4, cx + 4, cy + 4)) {
+    const ug = C.layer < 0, portal = !ug && nearPortal(cx, cy);
+    // sous terre : seuls les murs du tunnel comptent
+    if (ug) {
+      let nb = null, end = false;
+      for (const id of World.query('roads', cx - 25, cy - 25, cx + 25, cy + 25)) {
+        const r = M.roads[id]; if (!DRIVABLE(r.rt) || rLayer(r) !== C.layer) continue;
+        const q = roadNear(r, cx, cy), out = q.d - (roadHW(r) + 0.3 - R);
+        if (!nb || out < nb.out) nb = { out, q };
+        const p = r.pts, n = p.length; if (Math.hypot(cx - p[0], cy - p[1]) < 6 || Math.hypot(cx - p[n - 2], cy - p[n - 1]) < 6) end = true;
+      }
+      if (nb && nb.out > 0 && !end) { const l = nb.q.d || 1; best = { pen: nb.out, nx: (nb.q.x - cx) / l, ny: (nb.q.y - cy) / l }; }
+    }
+    if (!ug && !portal) for (const id of World.query('blds', cx - 4, cy - 4, cx + 4, cy + 4)) {
       const p = M.blds[id].pts, n = p.length / 2;
       let inside = false, md = 1e9, nx = 0, ny = 0;
       for (let i = 0, j = n - 1; i < n; j = i++) {
@@ -2416,14 +2453,14 @@ function collide() {
       if (!best || pen > best.pen) best = { pen, nx, ny };
     }
     // arbres (troncs) des cellules voisines
-    const tc = TREE_CELL, i0 = Math.floor((cx - 3) / tc), i1 = Math.floor((cx + 3) / tc), j0 = Math.floor((cy - 3) / tc), j1 = Math.floor((cy + 3) / tc);
+    const tc = TREE_CELL, i0 = Math.floor((cx - 3) / tc), i1 = Math.floor((cx + 3) / tc), j0 = Math.floor((cy - 3) / tc), j1 = ug ? j0 - 1 : Math.floor((cy + 3) / tc);
     for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
       const t = treeAt(i, j); if (!t || t.type === 3 || t.type === 4 && t.h < 3) continue;
       const tr = t.type === 3 ? 0 : 0.45, dx = cx - t.x, dy = cy - t.y, d = Math.hypot(dx, dy);
       if (d < R + tr && d > 1e-3) { const pen = R + tr - d; if (!best || pen > best.pen) best = { pen, nx: dx / d, ny: dy / d }; }
     }
     // mobilier : mâts solides, panneaux et balises renversés au passage
-    Furn.query(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, p => {
+    if (!ug) Furn.query(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, p => {
       let dx = cx - p.x, dy = cy - p.y;
       if (p.kind === 'gr') {   // glissière : segment de 2,6 m
         if (p.ly > (C.layer || 0)) return;   // glissière d'un pont : on passe dessous
@@ -2465,7 +2502,28 @@ function nearestRoad(x, y, radius = 400, maxRt = 10, layer) {
   }
   return best;
 }
-// --- couches (ponts) ---
+// --- couches (ponts, tunnels) ---
+// couche effective d'une route : un tunnel est toujours sous terre (niveau -1 au moins)
+const rLayer = r => r.flags & 4 ? Math.min(r.layer, -1) : r.layer;
+const roadHW = r => (r.wd || ROAD_STYLE[r.rt].w) / 2;
+// point le plus proche sur une route
+function roadNear(r, x, y) {
+  const p = r.pts, n = p.length; let md = 1e9, qx = 0, qy = 0, end = false;
+  for (let i = 0; i + 3 < n; i += 2) {
+    const ax = p[i], ay = p[i + 1], ex = p[i + 2] - ax, ey = p[i + 3] - ay, L2 = ex * ex + ey * ey || 1, u0 = ((x - ax) * ex + (y - ay) * ey) / L2, u = clamp(u0, 0, 1);
+    const X = ax + ex * u, Y = ay + ey * u, d = Math.hypot(x - X, y - Y);
+    if (d < md) { md = d; qx = X; qy = Y; end = (i === 0 && u0 <= 0) || (i + 4 >= n && u0 >= 1); }
+  }
+  return { d: md, x: qx, y: qy, end };   // end : on est au-delà d'un bout du tronçon
+}
+// près d'une entrée de tunnel (bouche ouverte : pas de bâtiment qui bloque)
+function nearPortal(x, y, m = 10) {
+  for (const id of World.query('roads', x - m, y - m, x + m, y + m)) {
+    const r = World.M.roads[id]; if (!(r.flags & 4)) continue;
+    const p = r.pts, n = p.length; if (Math.hypot(x - p[0], y - p[1]) < m || Math.hypot(x - p[n - 2], y - p[n - 1]) < m) return r;
+  }
+  return null;
+}
 // distance d'un point à une route (m)
 function roadDist(r, x, y) {
   const p = r.pts; let md = 1e9;
@@ -2478,23 +2536,29 @@ function roadDist(r, x, y) {
 // couche où roule la voiture : on garde la couche courante tant qu'une route de cette couche
 // passe sous les roues ; sinon on prend celle de la route la plus proche (montée sur un pont…)
 function updateCarLayer(force) {   // force : placement direct, on prend la route la plus proche
-  const C = Car; let best = null, keep = false;
+  const C = Car; let best = null, keep = false, sameNear = false;
   C.layer = C.layer || 0;
-  for (const id of World.query('roads', C.x - 14, C.y - 14, C.x + 14, C.y + 14)) {
-    const r = World.M.roads[id]; if (r.flags & 4 || !DRIVABLE(r.rt)) continue;
-    const d = roadDist(r, C.x, C.y) - (r.wd || ROAD_STYLE[r.rt].w) / 2; if (d > 0.8) continue;
-    if (r.layer === C.layer && !force) { keep = true; break; }
-    // on ne monte sur une couche supérieure que par le bout du tronçon (rampe d'accès)
-    if (r.layer > C.layer && !force) { const p = r.pts, n = p.length; if (Math.min(Math.hypot(C.x - p[0], C.y - p[1]), Math.hypot(C.x - p[n - 2], C.y - p[n - 1])) > 14) continue; }
-    if (!best || d < best.d) best = { d, ly: r.layer };
+  for (const id of World.query('roads', C.x - 20, C.y - 20, C.x + 20, C.y + 20)) {
+    const r = World.M.roads[id]; if (!DRIVABLE(r.rt)) continue;
+    const ly = rLayer(r), q = roadNear(r, C.x, C.y), d = q.d - roadHW(r);
+    if (ly === C.layer && d < 12) sameNear = true;
+    if (d > 0.8) continue;
+    // une route de la couche courante qui continue sous les roues : on y reste
+    // (si on dépasse son bout, on laisse la main à la route suivante, d'une autre couche peut-être)
+    if (ly === C.layer && !force) { if (!q.end) { keep = true; break; } continue; }
+    // on ne change de couche (pont, tunnel) que par le bout du tronçon : rampe, bouche du tunnel
+    if (ly !== C.layer && !force) { const p = r.pts, n = p.length; if (Math.min(Math.hypot(C.x - p[0], C.y - p[1]), Math.hypot(C.x - p[n - 2], C.y - p[n - 1])) > 14) continue; }
+    if (force && r.flags & 4) continue;
+    if (!best || d < best.d) best = { d, ly };
   }
   if (!keep && best) C.layer = best.ly;
+  else if (!keep && !sameNear && C.layer > 0) C.layer = 0;   // tombé d'un pont
 }
 // ponts au-dessus du point (x, y) pour un véhicule de la couche ly
 function bridgeOver(x, y, ly, m = 2.5) {
   for (const id of World.query('roads', x - 14, y - 14, x + 14, y + 14)) {
     const r = World.M.roads[id]; if (r.layer <= ly || r.flags & 4) continue;
-    if (roadDist(r, x, y) < (r.wd || ROAD_STYLE[r.rt].w) / 2 + m) return true;
+    if (roadDist(r, x, y) < roadHW(r) + m) return true;
   }
   return false;
 }
@@ -2602,6 +2666,10 @@ function updateDrive(dt) {
 // nom de la route sous la voiture (pour le HUD), mis à jour quelques fois par seconde
 let roadNameT = 0;
 function currentRoadName() {
+  if (Car.layer < 0) {   // sous terre
+    let best = null; for (const id of World.query('roads', Car.x - 20, Car.y - 20, Car.x + 20, Car.y + 20)) { const r = World.M.roads[id]; if (r.flags & 4) { const d = roadDist(r, Car.x, Car.y); if (!best || d < best.d) best = { d, r }; } }
+    return 'Niveau −1 · ' + ((best && World.M.meta.names[best.r.name]) || 'tunnel');
+  }
   const r = nearestRoad(Car.x, Car.y, 25, 10, Car.layer || 0) || nearestRoad(Car.x, Car.y, 25);
   if (!r || r.d - r.r.rt * 3 > 9) return '';
   return World.M.meta.names[r.r.name] || '';
@@ -2646,8 +2714,9 @@ function buildHud() {
   }
 }
 let fps = 60, last = performance.now(), saveT = 0;
+let frameDt = 0.016;
 function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000); last = now; time += dt;
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; time += dt; frameDt = dt;
   fps = lerp(fps, 1 / Math.max(dt, 1e-3), 0.05);
   if (mode === 'drive') { updateDrive(dt); updateCarLayer(); Traffic.update(dt); Traffic.collide(); checkTownSigns(dt); } else if (mode === 'free') updateFree(dt); else updateMap(dt);
   if (mode === 'map') renderMap(); else renderWorld();
