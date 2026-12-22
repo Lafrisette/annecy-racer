@@ -169,6 +169,7 @@ const World = {
     for (const k of ['land', 'ww', 'roads', 'blds']) this.idx[k] = this.buildIndex(M[k]);
     this.stamp = new Uint32Array(Math.max(M.land.length, M.ww.length, M.roads.length, M.blds.length) + 1); this.stampN = 1;
     this.prepShade();
+    this.smoothWidths();
   },
   buildIndex(list) {
     const g = Array.from({ length: this.gx * this.gy }, () => []);
@@ -192,6 +193,26 @@ const World = {
       out.push(id);
     }
     return out.sort((a, b) => a - b);
+  },
+  // Largeur de chaussée lissée : l'IGN donne une largeur par tronçon, d'où des marches d'un
+  // morceau à l'autre. On regroupe les tronçons qui se prolongent (même type, même sens,
+  // carrefour à deux branches seulement) et chaque groupe prend la largeur médiane.
+  smoothWidths() {
+    const R = this.M.roads, base = r => { const st = ROAD_STYLE[r.rt]; let w = r.width > 0 ? clamp(r.width + 1, st.w * 0.6, st.w * 1.6) : st.w; if (r.lanes >= 3 && r.rt <= 3) w = Math.max(w, r.lanes * 3.3); return w; };
+    const par = R.map((_, i) => i), find = i => { while (par[i] !== i) i = par[i] = par[par[i]]; return i; };
+    const nodes = new Map();
+    R.forEach((r, id) => { const p = r.pts, n = p.length; if (n < 4) return; for (const e of [0, 1]) { const k = Math.round((e ? p[n - 2] : p[0]) * 2) + ',' + Math.round((e ? p[n - 1] : p[1]) * 2); if (!nodes.has(k)) nodes.set(k, []); nodes.get(k).push(id); } });
+    for (const L of nodes.values()) {
+      if (L.length !== 2) continue;
+      const a = R[L[0]], b = R[L[1]];
+      if (a.rt === b.rt && (a.flags & 17) === (b.flags & 17) && (a.flags & 6) === (b.flags & 6)) par[find(L[0])] = find(L[1]);
+    }
+    const groups = new Map();
+    R.forEach((r, id) => { const g = find(id); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(id); });
+    for (const L of groups.values()) {
+      const ws = L.map(id => base(R[id])).sort((x, y) => x - y), w = ws[ws.length >> 1];
+      for (const id of L) R[id].wd = w;
+    }
   },
   // altitude bilinéaire (m)
   alt(x, y) {
@@ -234,7 +255,7 @@ const World = {
       const f = this.M.roads[id]; if (f.flags & 4 || f.rt === this.RT.rail) continue;
       const st = ROAD_STYLE[f.rt], fill = f.flags & 32 ? 'pave' : (f.flags & 8 || st.fill === 'dirt') ? 'dirt' : st.fill === 'pave' ? 'pave' : 'asph';
       g.strokeStyle = fill === 'dirt' ? 'rgb(252,0,0)' : fill === 'pave' ? 'rgb(253,0,0)' : 'rgb(250,0,0)';
-      g.lineWidth = (f.width > 0 ? clamp(f.width + 1, st.w * 0.6, st.w * 1.6) : st.w) + 1.2; g.beginPath(); tracePath(g, f.pts, false); g.stroke();
+      g.lineWidth = (f.wd || st.w) + 1.2; g.beginPath(); tracePath(g, f.pts, false); g.stroke();
     }
     g.fillStyle = 'rgb(251,0,0)';
     for (const id of this.query('blds', x0, y0, x0 + this.LT, y0 + this.LT)) { const f = this.M.blds[id]; g.beginPath(); tracePath(g, f.pts, true); g.fill(); }
@@ -435,7 +456,7 @@ function drawRoads(g, S, x0, y0, x1, y1) {
   const M = World.M, ids = World.query('roads', x0 - 30, y0 - 30, x1 + 30, y1 + 30), k = 1 / S, z = S;
   const list = ids.map(id => M.roads[id]).filter(r => !(r.flags & 4) && z >= ROAD_STYLE[r.rt].min);
   g.lineCap = 'round'; g.lineJoin = 'round';
-  const wOf = r => { const st = ROAD_STYLE[r.rt]; let w = r.width > 0 ? clamp(r.width + 1, st.w * 0.6, st.w * 1.6) : st.w; /* largeur réelle (IGN) si connue */ if (r.lanes >= 3 && r.rt <= 3) w = Math.max(w, r.lanes * 3.3); return Math.max(w, (r.rt <= 4 ? 1.6 : 1) / S); };
+  const wOf = r => Math.max(r.wd || ROAD_STYLE[r.rt].w, (r.rt <= 4 ? 1.6 : 1) / S);   // largeur lissée (World.smoothWidths)
   const layers = [...new Set(list.map(r => r.layer))].sort((a, b) => a - b);
   for (const ly of layers) {
     const L = list.filter(r => r.layer === ly);
@@ -462,14 +483,24 @@ function drawRoads(g, S, x0, y0, x1, y1) {
       }
       g.strokeStyle = setPat(Tex[fill], k); g.lineWidth = w; g.beginPath(); tracePath(g, r.pts, false); g.stroke();
     }
-    // marquages au sol (vue proche seulement)
+    // marquages au sol (vue proche seulement). Les lignes de rive de toutes les routes sont
+    // posées d'abord, puis le revêtement de toutes les routes repasse par-dessus : une rive
+    // s'interrompt donc au débouché d'une autre route, et les bouts de tronçon ne font plus de boucle.
+    const lw = Math.max(0.16, 0.7 / S), edged = r => { const st = ROAD_STYLE[r.rt]; return (st.mark === 'edge' || st.mark === 'motor') && !(r.flags & 8); };
+    if (S >= 0.9 && L.some(edged)) {
+      g.lineCap = 'round';   // bouts ronds : la réunion des tracés donne une rive continue aux jonctions
+      g.strokeStyle = 'rgba(240,238,225,0.85)';
+      for (const r of L) if (edged(r)) { g.lineWidth = wOf(r) - 0.8; g.beginPath(); tracePath(g, r.pts, false); g.stroke(); }
+      for (const r of L) {
+        if (r.rt === World.RT.path || r.rt === World.RT.rail || ROAD_STYLE[r.rt].fill === 'cycle') continue;
+        let fill = ROAD_STYLE[r.rt].fill; if (r.flags & 8 && fill === 'asph') fill = 'dirt'; if (r.flags & 32) fill = 'pave';
+        g.strokeStyle = setPat(Tex[fill], k); g.lineWidth = edged(r) ? wOf(r) - 0.8 - lw * 2 : wOf(r);
+        g.beginPath(); tracePath(g, r.pts, false); g.stroke();
+      }
+    }
     if (S >= 0.9) for (const r of L) {
       const st = ROAD_STYLE[r.rt]; if (!st.mark || r.flags & 8) continue;
-      const w = wOf(r), lw = Math.max(0.16, 0.7 / S);
-      if (st.mark === 'edge' || st.mark === 'motor') {
-        g.strokeStyle = 'rgba(240,238,225,0.85)'; g.lineWidth = w - 0.8; g.beginPath(); tracePath(g, r.pts, false); g.stroke();
-        g.strokeStyle = setPat(Tex.asph, k); g.lineWidth = w - 0.8 - lw * 2; g.beginPath(); tracePath(g, r.pts, false); g.stroke();
-      }
+      const w = wOf(r);
       if (!(r.flags & 1) && r.lanes !== 1) {
         g.strokeStyle = 'rgba(245,242,228,0.85)'; g.lineWidth = lw; g.setLineDash(st.mark === 'center' ? [3, 7] : [3, 10]); g.lineCap = 'butt';
         g.beginPath(); tracePath(g, r.pts, false); g.stroke(); g.setLineDash([]); g.lineCap = 'round';
@@ -991,7 +1022,7 @@ function furnModel(p) {
 
 const Furn = {
   cells: new Map(), knocked: new Set(), jIdx: new Map(),
-  hw(r) { const st = ROAD_STYLE[r.rt], w = r.width > 0 ? clamp(r.width + 1, st.w * 0.6, st.w * 1.6) : st.w; return w / 2; },
+  hw(r) { return (r.wd || ROAD_STYLE[r.rt].w) / 2; },
   // direction (angle) en quittant le carrefour par l'extrémité e de la route, lissée sur ~10 m
   away(p, e) {
     const n = p.length / 2, x = e ? p[2 * n - 2] : p[0], y = e ? p[2 * n - 1] : p[1];
